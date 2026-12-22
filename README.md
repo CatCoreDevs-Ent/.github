@@ -21,6 +21,19 @@ gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build 
   reddedilir. Kimlikler runner'ın ortamından gelir, çağıranın secret vermesi gerekmez.
 - Araçlar (cosign, Trivy, crane, gitleaks) sabit sürüm ve sha256 ile indirilir; action'lar commit SHA'sıyla sabit.
 
+### Yayın ve dal derlemesi ayrımı (v1.5.0)
+
+Hat her derlemeye `BUILDKIT_CACHE_MOUNT_NS=<release|branch>/<owner>/<repo>` ve
+`BUILDKIT_SANDBOX_HOSTNAME=<release|branch>-build` verir (`release` = yayımlayan derleme). Dal derlemesi böylece
+yayının önbellek bağlarına ve katmanlarına dokunamaz; yayın-yayın ve dal-dal paylaşımı sürer. `build-args`'ta aynı
+adlar verilirse yok sayılır (uyarı).
+
+- İlk yayın derlemesi soğuk başlar (bağlar ve katmanlar): bir kerelik yavaşlık beklenir.
+- Dal derlemeleri yayının registry (Zot) önbelleğinden yararlanamaz, yalnızca buildkitd'nin yerel önbelleğini kullanır.
+- İmaj içeriği değişmez; istisna `hostname` / `uname -n` okuyan `RUN`.
+- Güvenlik sınırı değildir: workflow'u, `# syntax=` frontend'ini ya da `test-command`'ı değiştiren dal buildkitd'ye
+  doğrudan istediğini gönderebilir. Kalıcı çözüm yayın ve dal için ayrı buildkitd.
+
 | Girdi | Varsayılan | |
 |---|---|---|
 | `image` | (zorunlu) | `<uygulama>/<bileşen>` |
@@ -70,8 +83,8 @@ Girdi verilmezse hiçbir şey değişmez. Verilirse:
   root). İndirmeyi Dockerfile'ın başında yap: token en çok 1 saat geçerli.
 - **Kabul edilen risk:** `catcore-arc`'ta koşan her org reposu (yalnızca özel repolar) bu App token'ını üretebilir;
   yetkisi `catcore-sdk`, `ccp-kit` ve `ccp-sdk`'yı okumak. Zot'a push ve cosign imzası gibi ortak CI kimliğiyle aynı
-  sınıf. BuildKit'in önbellek bağları (`--mount=type=cache,id=…`) repolar arasında paylaşılır: aynı id'yi bağlayan
-  başka bir Dockerfile indirilen kaynağı görebilir (token oraya girmez).
+  sınıf. BuildKit'in önbellek bağları (`--mount=type=cache,id=…`) v1.5.0'dan beri repoya göre ayrılır (yukarıda);
+  katman önbelleği repolar arasında ortaktır (token oraya girmez).
 
 Çağıran (iş düzeyinde izinler; `secrets` yok):
 
@@ -81,7 +94,7 @@ jobs:
     permissions:
       contents: read
       packages: read            # yalnızca npm-github-packages için
-    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@<commit-sha> # v1.4.0
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@<commit-sha> # v1.5.0
     with:
       image: urun/api
       private-repos: catcore-sdk      # ya da ccp-sdk, ccp-kit (virgülle)

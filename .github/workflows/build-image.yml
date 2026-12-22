@@ -36,6 +36,19 @@ name: build-image
 # sırası commit sırasını izler). Bedel: BuildKit epoch'u WORKDIR'a yazar, ilk WORKDIR'dan sonraki katmanlar her
 # commit'te önbelleksiz koşar. Dosya zamanları değişmez (rewrite-timestamp yok).
 #
+# Yayın ve dal derlemesi ayrımı (v1.5.0). Ortak buildkitd'de bir dal derlemesi yayının önbelleğini değiştirememeli.
+# Hat iki build-arg verir; TÜR = yayın (PUBLISH=true) için release, öteki her derleme için branch:
+#   BUILDKIT_CACHE_MOUNT_NS=TÜR/<owner>/<repo>   RUN --mount=type=cache bağları türe ve repoya göre ayrılır.
+#   BUILDKIT_SANDBOX_HOSTNAME=TÜR-build          Katman önbelleği türe göre ayrılır. Tek başına ad alanı yetmez: bağ
+#                                                kimliği katman anahtarına girmez, yayın dalın ürettiği katmanı alırdı.
+# Çağıran build-args'ta bu adları verirse hattın değeri kazanır (sonda eklenir) ve uyarı basılır.
+# shortcut: katman önbelleği hostname ile ayrılıyor; kalıcı çözüm yayın ve dal derlemeleri için ayrı buildkitd. Bu bir
+# güvenlik sınırı değildir: workflow'u, `# syntax=` frontend'ini ya da test-command'ı değiştiren dal buildkitd'ye
+# istediğini gönderebilir. Kapattığı şey, dal derlemesindeki RUN'ların (ör. bağımlılık betikleri) yayına sızması.
+# İmaj içeriği değişmez; istisna hostname okuyan RUN (hostname, uname -n). Bedeller: ilk yayın derlemesi soğuk başlar
+# (bir kerelik yavaşlık beklenir); dal derlemeleri yayının registry önbelleğinden yararlanamaz, yalnızca buildkitd'nin
+# yerel önbelleğini kullanır (RAM'de; pod yeniden başlayınca boşalır).
+#
 # Araçlar sabit sürüm ve sha256 ile indirilir. Trivy'nin ikilisi seçilirken release imzası da doğrulandı
 # (cosign verify-blob, aquasecurity/trivy release workflow'unun kimliği); trivy-action/setup-trivy kullanılmaz
 # (CVE-2026-33634). Sürüm yükseltirken checksum release'teki *checksums.txt'den alınır.
@@ -200,10 +213,15 @@ jobs:
               echo "::error::cosign anahtarı ya da parolası yok"; exit 1
             fi
           fi
+          if grep -qE '^BUILDKIT_(CACHE_MOUNT_NS|SANDBOX_HOSTNAME)(=|$)' <<<"$BUILD_ARGS"; then
+            echo "::warning::build-args'taki BUILDKIT_CACHE_MOUNT_NS / BUILDKIT_SANDBOX_HOSTNAME yok sayılır: bunları hat verir"
+          fi
+          kind=branch; if [[ "$publish" == true ]]; then kind=release; fi
           dockerfile="${DOCKERFILE:-$CONTEXT/Dockerfile}"
           ref="$CI_REGISTRY/$IMAGE"
           {
             echo "PUBLISH=$publish"
+            echo "CACHE_KIND=$kind"
             echo "DOCKERFILE=$dockerfile"
             echo "REF=$ref"
             echo "CACHE_REF=$CI_REGISTRY/cache/$IMAGE"
@@ -343,6 +361,9 @@ jobs:
           args=(--file "$DOCKERFILE" --platform "$PLATFORM" --target "$TEST_TARGET" --output type=cacheonly
                 --cache-from "type=registry,ref=$CACHE_REF")
           while IFS= read -r a; do if [[ -n "$a" ]]; then args+=(--build-arg "$a"); fi; done <<<"$BUILD_ARGS"
+          # BUILD_ARGS'tan sonra: aynı ad iki kez verilirse buildx sonuncuyu alır. Test ve build aynı değerleri görür.
+          args+=(--build-arg "BUILDKIT_CACHE_MOUNT_NS=$CACHE_KIND/$GITHUB_REPOSITORY"
+                 --build-arg "BUILDKIT_SANDBOX_HOSTNAME=$CACHE_KIND-build")
           for s in github_token git_config npm_token; do
             if [[ -n "${BUILD_SECRETS:-}" && -f "$BUILD_SECRETS/$s" ]]; then args+=(--secret "id=$s,src=$BUILD_SECRETS/$s"); fi
           done
@@ -361,6 +382,9 @@ jobs:
                 --cache-from "type=registry,ref=$CACHE_REF")
           if [[ -n "$TARGET" ]]; then args+=(--target "$TARGET"); fi
           while IFS= read -r a; do if [[ -n "$a" ]]; then args+=(--build-arg "$a"); fi; done <<<"$BUILD_ARGS"
+          # BUILD_ARGS'tan sonra: aynı ad iki kez verilirse buildx sonuncuyu alır. Test ve build aynı değerleri görür.
+          args+=(--build-arg "BUILDKIT_CACHE_MOUNT_NS=$CACHE_KIND/$GITHUB_REPOSITORY"
+                 --build-arg "BUILDKIT_SANDBOX_HOSTNAME=$CACHE_KIND-build")
           for s in github_token git_config npm_token; do
             if [[ -n "${BUILD_SECRETS:-}" && -f "$BUILD_SECRETS/$s" ]]; then args+=(--secret "id=$s,src=$BUILD_SECRETS/$s"); fi
           done
