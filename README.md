@@ -21,18 +21,15 @@ gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build 
   reddedilir. Kimlikler runner'ın ortamından gelir, çağıranın secret vermesi gerekmez.
 - Araçlar (cosign, Trivy, crane, gitleaks) sabit sürüm ve sha256 ile indirilir; action'lar commit SHA'sıyla sabit.
 
-### Yayın ve dal derlemesi ayrımı (v1.5.0)
+### Önbellek (v1.6.0)
 
-Hat her derlemeye `BUILDKIT_CACHE_MOUNT_NS=<release|branch>/<owner>/<repo>` ve
-`BUILDKIT_SANDBOX_HOSTNAME=<release|branch>-build` verir (`release` = yayımlayan derleme). Dal derlemesi böylece
-yayının önbellek bağlarına ve katmanlarına dokunamaz; yayın-yayın ve dal-dal paylaşımı sürer. `build-args`'ta aynı
-adlar verilirse yok sayılır (uyarı).
+Yayımlayan derleme önbellekten hiçbir şey okumaz: `--no-cache` ve her çalıştırmaya özgü `--mount=type=cache` ad alanı.
+Zot'taki `cache/**` artık okunmaz ve yazılmaz. Dal derlemeleri yalnızca buildkitd'nin yerel önbelleğini kullanır.
 
-- İlk yayın derlemesi soğuk başlar (bağlar ve katmanlar): bir kerelik yavaşlık beklenir.
-- Dal derlemeleri yayının registry (Zot) önbelleğinden yararlanamaz, yalnızca buildkitd'nin yerel önbelleğini kullanır.
+- **Bedel:** her yayın soğuk derlenir. `test-target` varsa ortak katmanlar ve indirmeler iki kez koşar (bağ aynı derlemenin
+  adımları arasında çalışır, test ve build arasında taşınmaz). `timeout-minutes` buna göre verilir.
 - İmaj içeriği değişmez; istisna `hostname` / `uname -n` okuyan `RUN`.
-- Güvenlik sınırı değildir: workflow'u, `# syntax=` frontend'ini ya da `test-command`'ı değiştiren dal buildkitd'ye
-  doğrudan istediğini gönderebilir. Kalıcı çözüm yayın ve dal için ayrı buildkitd.
+- `build-args`'ta `BUILDKIT_CACHE_MOUNT_NS` ya da `BUILDKIT_SANDBOX_HOSTNAME` verilirse yok sayılır (uyarı).
 
 | Girdi | Varsayılan | |
 |---|---|---|
@@ -83,8 +80,7 @@ Girdi verilmezse hiçbir şey değişmez. Verilirse:
   root). İndirmeyi Dockerfile'ın başında yap: token en çok 1 saat geçerli.
 - **Kabul edilen risk:** `catcore-arc`'ta koşan her org reposu (yalnızca özel repolar) bu App token'ını üretebilir;
   yetkisi `catcore-sdk`, `ccp-kit` ve `ccp-sdk`'yı okumak. Zot'a push ve cosign imzası gibi ortak CI kimliğiyle aynı
-  sınıf. BuildKit'in önbellek bağları (`--mount=type=cache,id=…`) v1.5.0'dan beri repoya göre ayrılır (yukarıda);
-  katman önbelleği repolar arasında ortaktır (token oraya girmez).
+  sınıf. Yayımlayan derleme önbellek okumaz (yukarıda).
 
 Çağıran (iş düzeyinde izinler; `secrets` yok):
 
@@ -161,7 +157,7 @@ config'inin ve geçmişinin `created` alanını commit zamanına eşitler (dosya
 sırası böylece build sırasını değil commit sırasını izler.
 
 - **Bedel:** BuildKit epoch'u `WORKDIR`'ın oluşturma işlemine yazar: ilk `WORKDIR`'dan sonraki katmanlar her
-  commit'te önbelleksiz koşar. Bağımlılık indirmesi önbellek bağıyla (`--mount=type=cache`) hafifler.
+  commit'te önbelleksiz koşar.
 - Committer zamanı eski bir commit (eski dalın fast-forward'ı) ya da geçişteki ilk build, önceki imajın build
   zamanlı `created`'ından eski görünebilir; o zaman Kargo yeni Freight çıkarmaz.
 - `ARG SOURCE_DATE_EPOCH` diyen Dockerfile değeri RUN ortamında da görür; demeyen görmez.
