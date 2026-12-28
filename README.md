@@ -21,6 +21,23 @@ gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build 
   reddedilir. Kimlikler runner'ın ortamından gelir, çağıranın secret vermesi gerekmez.
 - Araçlar (cosign, Trivy, crane, gitleaks) sabit sürüm ve sha256 ile indirilir; action'lar commit SHA'sıyla sabit.
 
+### Registry kimliği: `registry-oidc` (v1.7.0)
+
+`true` ise hat Zot'a runner'ın ortak kimliği yerine işin kısa ömürlü GitHub OIDC jetonuyla yazar. Zot'ta
+`<uygulama>/**` kuralı o repoya açılmış olmalı (platform işi). Verilmezse hiçbir şey değişmez.
+
+```yaml
+jobs:
+  image:
+    permissions:
+      contents: read
+      id-token: write
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@<commit-sha> # v1.7.0
+    with:
+      image: <uygulama>/<bileşen>
+      registry-oidc: true
+```
+
 ### Önbellek (v1.6.0)
 
 Yayımlayan derleme önbellekten hiçbir şey okumaz: `--no-cache` ve her çalıştırmaya özgü `--mount=type=cache` ad alanı.
@@ -44,6 +61,7 @@ Zot'taki `cache/**` artık okunmaz ve yazılmaz. Dal derlemeleri yalnızca build
 | `private-repos` | | git bağımlılığı olarak okunan özel repolar (virgül ya da satırla, sahipsiz: `ccp-sdk`); BuildKit'te `id=github_token` ve `id=git_config` (v1.4.0) |
 | `private-go-repos` | | `private-repos`'un eski adı (v1.3.0, Go modülleri); ikisi birleşir |
 | `created-from-commit` | `false` | `true`: imajın `created` zamanı commit zamanı (`SOURCE_DATE_EPOCH`, v1.4.0); bedeli aşağıda |
+| `registry-oidc` | `false` | Zot'a işin GitHub OIDC jetonuyla yaz (çağıran işte `id-token: write`) |
 | `npm-github-packages` | `false` | `true`: GitHub Packages (npm) için işin `GITHUB_TOKEN`'ı; BuildKit'te `id=npm_token` |
 
 Çıktılar: `image`, `digest`, `tag`. Reusable workflow `secrets:` almaz; çağıranın secret vermesi gerekmez.

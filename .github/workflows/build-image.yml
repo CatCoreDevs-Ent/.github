@@ -32,6 +32,10 @@ name: build-image
 #   npm-github-packages  GitHub Packages (npm.pkg.github.com) için işin GITHUB_TOKEN'ı; izni çağıran iş verir
 #                        (permissions: packages: read).
 #
+# Registry kimliği (v1.7.0, isteğe bağlı): registry-oidc: true → Zot'a runner'ın ortak kimliği yerine işin birkaç dakikalık
+# GitHub OIDC jetonuyla yazılır (saklanan parola yok; Zot jetondaki repo, dal ve hattı denetler). Çağıran iş
+# permissions'a id-token: write ekler. BuildKit jetonla gönderemediği için imaj dosyaya yazılır, crane gönderir.
+#
 # İmajın created zamanı (isteğe bağlı): created-from-commit: true → SOURCE_DATE_EPOCH = commit zamanı (Kargo NewestBuild
 # sırası commit sırasını izler). Bedel: BuildKit epoch'u WORKDIR'a yazar, ilk WORKDIR'dan sonraki katmanlar her
 # commit'te önbelleksiz koşar. Dosya zamanları değişmez (rewrite-timestamp yok).
@@ -108,6 +112,10 @@ on:
         description: "true: imajın created zamanı commit zamanı (SOURCE_DATE_EPOCH; Kargo NewestBuild). Bedel: ilk WORKDIR'dan sonraki katmanlar her commit'te önbelleksiz"
         type: boolean
         default: false
+      registry-oidc:
+        description: "true: Zot'a ortak kimlik yerine işin GitHub OIDC jetonuyla yazılır (çağıran işte id-token: write; Zot'ta <uygulama>/** kuralı bu repoya açılmış olmalı)"
+        type: boolean
+        default: false
       npm-github-packages:
         description: "true: işin GITHUB_TOKEN'ı (çağıran işte packages: read) BuildKit'te secret id=npm_token (GitHub Packages)"
         type: boolean
@@ -172,6 +180,7 @@ jobs:
       PRIVATE_GO_REPOS: ${{ inputs.private-go-repos }}
       PRIVATE_REPOS: ${{ inputs.private-repos }}
       NPM_GITHUB_PACKAGES: ${{ inputs.npm-github-packages }}
+      REGISTRY_OIDC: ${{ inputs.registry-oidc }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
     steps:
       - name: Girdiler ve runner ortamı
@@ -207,6 +216,9 @@ jobs:
             test -s "${DOCKER_CONFIG:?}/config.json" || { echo "::error::Registry kimliği (DOCKER_CONFIG) yok"; exit 1; }
             if ! test -s "${CI_COSIGN_KEY:?}" || ! test -s "${CI_COSIGN_PASSWORD_FILE:?}"; then
               echo "::error::cosign anahtarı ya da parolası yok"; exit 1
+            fi
+            if [[ "$REGISTRY_OIDC" == true && -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
+              echo "::error::registry-oidc: çağıran işin izinlerinde id-token: write yok"; exit 1
             fi
           fi
           if grep -qE '^BUILDKIT_(CACHE_MOUNT_NS|SANDBOX_HOSTNAME)(=|$)' <<<"$BUILD_ARGS"; then
@@ -263,6 +275,23 @@ jobs:
             tar -xzf crane.tgz -C "$TOOLS" crane
           fi
           rm -rf "$RUNNER_TEMP/dl"
+          # registry-oidc: jeton birkaç dakikalık, bu yüzden Zot'a yazan her komut yenisini alır:
+          #   zot <komut…>  → geçici DOCKER_CONFIG (0600) + registrytoken; komut bitince silinir, değer basılmaz.
+          # Girdi kapalıyken komut ortak kimlikle (runner'ın DOCKER_CONFIG'i) aynen koşar.
+          cat >"$TOOLS/zot" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${REGISTRY_OIDC:-}" != true ]]; then exec "$@"; fi
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          curl -fsS --retry 3 -H @<(printf 'Authorization: Bearer %s' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$CI_REGISTRY" |
+            jq -e --arg r "$CI_REGISTRY" '(.value | strings | select(length > 0)) as $t | {auths: {($r): {registrytoken: $t}}}' >"$d/config.json" ||
+            { echo "::error::GitHub OIDC jetonu alınamadı"; exit 1; }
+          DOCKER_CONFIG="$d" "$@"
+          EOF
+          chmod 0755 "$TOOLS/zot"
           ls "$TOOLS"
 
       # Aynı commit için etiket zaten varsa (yeniden çalıştırma) yeniden build edilmez: etiket taşınmaz.
@@ -385,7 +414,10 @@ jobs:
           for s in github_token git_config npm_token; do
             if [[ -n "${BUILD_SECRETS:-}" && -f "$BUILD_SECRETS/$s" ]]; then args+=(--secret "id=$s,src=$BUILD_SECRETS/$s"); fi
           done
-          if [[ "$PUBLISH" == true ]]; then
+          if [[ "$PUBLISH" == true && "$REGISTRY_OIDC" == true ]]; then
+            # BuildKit jetonla (registrytoken) gönderemiyor: imaj dosyaya yazılır, crane gönderir (digest aynı kalır).
+            args+=(--metadata-file "$meta" --output "type=oci,dest=$RUNNER_TEMP/oci,tar=false,oci-mediatypes=true")
+          elif [[ "$PUBLISH" == true ]]; then
             args+=(--metadata-file "$meta"
                    --output "type=image,name=$REF,push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true")
           else
@@ -395,6 +427,10 @@ jobs:
           if [[ "$PUBLISH" == true ]]; then
             digest="$(jq -r '."containerimage.digest" // empty' "$meta")"
             [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::build digest'i okunamadı"; exit 1; }
+            if [[ "$REGISTRY_OIDC" == true ]]; then
+              zot crane push "$RUNNER_TEMP/oci" "$REF@$digest" >/dev/null
+              rm -rf "$RUNNER_TEMP/oci"
+            fi
             echo "digest=$digest" >>"$GITHUB_OUTPUT"
             echo "push: $REF@$digest (etiketsiz)"
           fi
@@ -450,8 +486,8 @@ jobs:
           export COSIGN_PASSWORD
           # cosign'ın varsayılan süresi 3 dk; registry'ye manifest yazmak (referrer) yavaş olabiliyor.
           sc=(--yes --timeout 15m --key "$CI_COSIGN_KEY" --signing-config "$RUNNER_TEMP/signing-config.json")
-          cosign sign "${sc[@]}" "$REF@$DIGEST"
-          cosign attest "${sc[@]}" --type cyclonedx --predicate "$RUNNER_TEMP/sbom.cdx.json" "$REF@$DIGEST"
+          zot cosign sign "${sc[@]}" "$REF@$DIGEST"
+          zot cosign attest "${sc[@]}" --type cyclonedx --predicate "$RUNNER_TEMP/sbom.cdx.json" "$REF@$DIGEST"
           cosign public-key --key "$CI_COSIGN_KEY" >"$RUNNER_TEMP/cosign.pub"
           unset COSIGN_PASSWORD
           # Kendi kendine doğrulama (aynı anahtar çiftinin açık anahtarıyla; tlog yok).
@@ -472,7 +508,7 @@ jobs:
             digest="$EXISTING"
           else
             digest="$DIGEST"
-            crane tag "$REF@$digest" "$TAG"
+            zot crane tag "$REF@$digest" "$TAG"
             [[ "$(crane digest "$REF:$TAG")" == "$digest" ]] || { echo "::error::etiket başka digest'i gösteriyor"; exit 1; }
           fi
           {
