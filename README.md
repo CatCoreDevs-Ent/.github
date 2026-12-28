@@ -90,7 +90,7 @@ jobs:
     permissions:
       contents: read
       packages: read            # yalnızca npm-github-packages için
-    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@<commit-sha> # v1.5.0
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@<commit-sha> # v1.6.0
     with:
       image: urun/api
       private-repos: catcore-sdk      # ya da ccp-sdk, ccp-kit (virgülle)
