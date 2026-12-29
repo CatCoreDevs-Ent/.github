@@ -6,7 +6,7 @@
     "helpers:pinGitHubActionDigests"
   ],
   "timezone": "Europe/Istanbul",
-  "schedule": ["* 6-17 * * 1"],
+  "schedule": ["* * * * 1-5"],
   "prConcurrentLimit": 5,
   "prHourlyLimit": 0,
   "minimumReleaseAge": "3 days",
