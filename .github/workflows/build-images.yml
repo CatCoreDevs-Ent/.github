@@ -740,3 +740,39 @@ jobs:
             echo "tag=$TAG"
             echo "images=$(jq -Rnc '[inputs | split("\t") | {image: .[0], digest: .[1], tag: .[2]}]' "$WORK/tagged.tsv")"
           } >>"$GITHUB_OUTPUT"
+
+      # Uygulama (<uygulama>/…) başına tek istek, bütün imajlar bittikten sonra: Kargo'nun o uygulamayı izleyen taraması hemen
+      # başlar (istek imaj seçmez, terfi başlatmaz). Yalnız bu çalıştırmada sha- alan imajı olan uygulama için; bir imajı
+      # düşen uygulamaya haber verilmez (eski ve yeni imajı karıştıran Freight'i hızlandırmasın). Adres gizlidir ve runner'daki
+      # dosyadan okunur: curl'e -K ile verilir, hata iletisi basılmaz. Dosya yoksa atlanır; hata işi düşürmez, yedek Kargo'nun
+      # aralıklı taramasıdır. Alıcıya hiç ulaşılamazsa kalan uygulamalar denenmez.
+      - name: Kargo'ya haber
+        if: ${{ !cancelled() && env.PUBLISH == 'true' && inputs.release }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          f="${CI_KARGO_WEBHOOK_URL_FILE:-}"
+          if [[ ! -s "$f" ]]; then echo "Kargo tetiği yok, aralıklı tarama bulur"; exit 0; fi
+          declare -A image_of=() failed=()
+          while IFS=$'\t' read -r key image _ _; do
+            case "$(cat "$WORK/$key.state" 2>/dev/null || true)" in
+              etiketlendi) image_of["${image%%/*}"]="$image" ;;
+              var | değişmedi) ;;
+              *) failed["${image%%/*}"]=1 ;;
+            esac
+          done <"$WORK/plan.tsv"
+          for app in "${!image_of[@]}"; do
+            if [[ -n "${failed[$app]:-}" ]]; then
+              echo "$app: etiketlenmeyen imajı var, haber verilmedi; aralıklı tarama bulur"
+              continue
+            fi
+            code="$(printf 'url = "%s"\n' "$(cat "$f")" | curl -K - -sS -o /dev/null -w '%{http_code}' --max-time 10 --retry 2 \
+              -H 'Content-Type: application/json' -d "{\"image\":\"$CI_REGISTRY/${image_of[$app]}\"}" 2>/dev/null)" || code=000
+            if [[ "$code" == 200 ]]; then
+              echo "Kargo tetiklendi: $app"
+            else
+              echo "::warning::$app: Kargo tetiklenemedi (HTTP $code), aralıklı tarama bulur"
+              if [[ "$code" == 000 ]]; then break; fi
+            fi
+          done

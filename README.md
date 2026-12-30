@@ -18,6 +18,8 @@ gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build 
   dağıtıma gidemez (dağıtım yalnızca `sha-*` etiketlerini izler). İstisna: repo kökünde gerekçeli `.trivyignore`.
 - İmza anahtarlı (cosign), şeffaflık kaydına yazılmaz; imza ve SBOM OCI 1.1 referrer'ı olarak imajın yanında durur.
   Doğrulama: `cosign verify --key cosign.pub --insecure-ignore-tlog <imaj>` (açık anahtar platform reposunda).
+- Etiketten sonra Kargo'ya tek istek gider, yeni imaj aralıklı tarama beklenmeden bulunur (v1.8.0). Adres runner'ın
+  ortamından gelir; yoksa adım atlanır, hata işi düşürmez. Çağırandan izin ya da sır istemez.
 - Yalnızca org'un özel repolarında çalışır (self-hosted runner `catcore-arc`); herkese açık repodan çağrılırsa iş
   reddedilir. Kimlikler runner'ın ortamından gelir, çağıranın secret vermesi gerekmez.
 - Araçlar (cosign, Trivy, crane, gitleaks) sabit sürüm ve sha256 ile indirilir; action'lar commit SHA'sıyla sabit.
@@ -208,6 +210,8 @@ gitleaks → TEK docker buildx bake (test aşaması + bütün imajlar) → etike
 - **Düşen imaj:** derleme ya da test düşerse hiçbir imaj etiketlenmez. Bir imaj taramada ya da imzada düşerse yalnız o
   etiketlenmez, ötekiler yayımlanır, iş kırmızı biter; özetteki tablo her imajın sonucunu yazar.
 - **Yeniden çalıştırma:** yalnız etiketi eksik imajlar derlenir, var olan etiket taşınmaz. Registry'ye ulaşılamazsa iş durur.
+- **Kargo'ya haber:** bütün imajlar bittikten sonra uygulama (`shop/…`) başına tek istek; yalnız bu çalıştırmada `sha-` alan
+  uygulama için. `release: false` koşusunda ve bir imajı düşen uygulamada gitmez, orada aralıklı tarama geçerlidir.
 - **Önceden hazırlama:** `release: false` ile imajlar derlenir, taranır, imzalanır ve `hazir-<12>` etiketi alır; dağıtım yalnız
   `sha-<12>`'yi izlediği için hiçbir ortama gitmez. Aşağıda.
 - **Girdiler** `build-image.yml` ile aynı anlamda: `context`, `dockerfile`, `platform`, `build-args`, `test-target`, `push`,
