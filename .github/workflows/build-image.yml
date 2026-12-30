@@ -518,3 +518,22 @@ jobs:
           } >>"$GITHUB_OUTPUT"
           echo "### $REF:$TAG" >>"$GITHUB_STEP_SUMMARY"
           echo "\`$REF@$digest\` (imzalı, SBOM'lu)" >>"$GITHUB_STEP_SUMMARY"
+
+      # Kargo'ya tek istek: yeni imajı hemen tarasın (istek imaj seçmez, terfi başlatmaz). Yalnız bu çalıştırma etiket
+      # koyduysa. Adres gizlidir ve runner'daki dosyadan okunur: curl'e -K ile verilir, hata iletisi basılmaz. Dosya yoksa
+      # atlanır; hata işi düşürmez, yedek Kargo'nun aralıklı taramasıdır.
+      - name: Kargo'ya haber
+        if: env.PUBLISH == 'true' && steps.existing.outputs.digest == '' && steps.publish.outputs.tag != ''
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          f="${CI_KARGO_WEBHOOK_URL_FILE:-}"
+          if [[ ! -s "$f" ]]; then echo "Kargo tetiği yok, aralıklı tarama bulur"; exit 0; fi
+          code="$(printf 'url = "%s"\n' "$(cat "$f")" | curl -K - -sS -o /dev/null -w '%{http_code}' --max-time 10 --retry 2 \
+            -H 'Content-Type: application/json' -d "{\"image\":\"$REF\"}" 2>/dev/null)" || code=000
+          if [[ "$code" == 200 ]]; then
+            echo "Kargo tetiklendi: $REF"
+          else
+            echo "::warning::Kargo tetiklenemedi (HTTP $code), aralıklı tarama bulur"
+          fi

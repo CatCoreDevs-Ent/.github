@@ -4,7 +4,7 @@ name: build-images
 #
 #   jobs:
 #     images:
-#       uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+#       uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.9.0
 #       with:
 #         images: |
 #           shop/api     api
@@ -30,6 +30,13 @@ name: build-images
 # Bunun için hedefler arasında yalnız aşama ve çıktı farklıdır: context, Dockerfile, build-args, sırlar ve önbellek ad alanı
 # ortaktır. Bu yüzden imaj başına build-arg YOK; imajlar arası fark Dockerfile aşamasındadır. Derlemeler arasında
 # hiçbir şey paylaşılmaz.
+#
+# Yalnız değişen imajlar (affected-command, isteğe bağlı): hat tam geçmişle checkout eder, her imajın tabanını bulur ve komuta
+# BASES_FILE ile verir. Taban, Kargo'nun seçeceği imajın commit'idir: kayıttaki sha-<12> etiketlerinden created'ı en yeni olan
+# (hazir- sayılmaz). O commit HEAD'in geçmişinde değilse taban yoktur, eski etikete düşülmez. Komut etkilenenleri JSON olarak
+# yazar, yalnız onlar derlenir; ötekiler "değişmedi" kalır, yeni etiket almaz. Tabanı olmayan imaj komut ne derse desin
+# derlenir. Komut deponun kendi kodudur: temiz ortamla koşar (sır ve jeton değişkeni yok). affected-all: true ise komut hiç
+# koşmaz, bütün imajlar derlenir (HEAD'in etiketi olan yine atlanır).
 #
 # Güvenlik (runner, kimlikler, sırlar, registry-oidc, created-from-commit, önbelleksiz yayın, sabit araçlar) build-image.yml ile
 # aynıdır; gerekçeleri o dosyanın başında. İki dosyadaki ortak adımlar birlikte değiştirilir.
@@ -61,6 +68,14 @@ on:
         description: "Aynı derlemede bir kez çalıştırılan Dockerfile aşaması (ör. test). Çıktısı atılır; düşerse hiçbir imaj etiketlenmez"
         type: string
         default: ""
+      affected-command:
+        description: "Etkilenen imajları seçen komut (bash, repo kökünde; ortamda BASES_FILE: {\"<uygulama>/<bileşen>\": \"<taban commit>\"}). stdout: [{\"app\", \"component\", \"package\"}]; package adları PACKAGES build-arg'ı olur. Boşsa bütün imajlar derlenir"
+        type: string
+        default: ""
+      affected-all:
+        description: "true: affected-command yok sayılır (koşmaz), bütün imajlar derlenir; bu commit'in etiketi olan imaj yine atlanır"
+        type: boolean
+        default: false
       push:
         description: "false: hiç yayımlama (sadece test + build). true olsa da sadece varsayılan dalda yayımlanır"
         type: boolean
@@ -91,7 +106,7 @@ on:
         default: false
     outputs:
       images:
-        description: "Etiketli imajlar, JSON dizi: [{image, digest, tag}], tag imajın kendi etiketi (bu çalıştırmada etiketlenenler ve etiketi zaten olanlar); yayımlanmadıysa []"
+        description: "Etiketli imajlar, JSON dizi: [{image, digest, tag}], tag imajın kendi etiketi (bu çalıştırmada etiketlenenler ve etiketi zaten olanlar; değişmeyenler yok); yayımlanmadıysa []"
         value: ${{ jobs.build.outputs.images }}
       tag:
         description: "Bu çalıştırmanın etiketi: sha-<12> ya da (release: false) hazir-<12>; yayımlanmadıysa boş"
@@ -142,6 +157,8 @@ jobs:
       PUSH_INPUT: ${{ inputs.push }}
       RELEASE: ${{ inputs.release }}
       PRIVATE_REPOS: ${{ inputs.private-repos }}
+      AFFECTED_COMMAND: ${{ !inputs.affected-all && inputs.affected-command || '' }}
+      AFFECTED_ALL: ${{ inputs.affected-all }}
       NPM_GITHUB_PACKAGES: ${{ inputs.npm-github-packages }}
       REGISTRY_OIDC: ${{ inputs.registry-oidc }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -227,12 +244,15 @@ jobs:
             echo "DEP_REPOS=$(IFS=,; echo "${dep_repos[*]}")"
           } >>"$GITHUB_ENV"
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+          if [[ "$AFFECTED_ALL" == true ]]; then echo "affected-all: affected-command koşmaz, bütün imajlar derlenir"; fi
           echo "$n imaj, etiket=$tag yayım=$publish (ref=$GITHUB_REF, varsayılan dal=$DEFAULT_BRANCH)"
           cut -f2- "$WORK/plan.tsv"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # '1' action'ın varsayılanı. affected-command tabanı geçmişte arar.
+          fetch-depth: ${{ env.AFFECTED_COMMAND != '' && '0' || '1' }}
 
       # buildx ortamdaki SOURCE_DATE_EPOCH'u build-arg'a taşır; BuildKit config ve history created'ını ona eşitler.
       # Dosya zamanları değişmez (rewrite-timestamp yok). Bütün hedefler aynı değeri görür (ortak aşama bölünmez).
@@ -259,6 +279,8 @@ jobs:
             install -m 0755 cosign "$TOOLS/cosign"
             get trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "$TRIVY_SHA256"
             tar -xzf trivy.tgz -C "$TOOLS" trivy
+          fi
+          if [[ "$PUBLISH" == true || -n "$AFFECTED_COMMAND" ]]; then
             get crane.tgz "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" "$CRANE_SHA256"
             tar -xzf crane.tgz -C "$TOOLS" crane
           fi
@@ -281,6 +303,106 @@ jobs:
           EOF
           chmod 0755 "$TOOLS/zot"
           ls "$TOOLS"
+
+      # Taban = Kargo'nun (NewestBuild) seçeceği imajın commit'i: sha-<12> etiketlerinden created'ı en yeni olan, eşitlikte adı
+      # büyük olan. created, Kargo'daki gibi config'in ve (varsa) created label'ının geç olanıdır. O commit HEAD'in geçmişinde
+      # tek başına bulunamazsa ya da created okunamazsa taban yok sayılır ve imaj derlenir: eski bir etikete göre "değişmedi"
+      # demek, ortamda çalışan başka sürümü yerinde bırakırdı. Her etiketin config'i okunur, READERS kadarı aynı anda.
+      # Kayda ulaşılamazsa iş durur. Komutun çıktısı denetlenir; listede olmayan imaj uyarıyla atlanır. Çıktılar:
+      #   $WORK/bases.tsv      anahtar, imaj, taban commit'i
+      #   $WORK/packages.tsv   imaj, paket (komutun seçtikleri)
+      #   $WORK/skip.tsv       anahtar, taban etiketi (değişmeyenler)
+      - name: Değişen imajlar
+        if: env.AFFECTED_COMMAND != ''
+        timeout-minutes: 10
+        env:
+          READERS: "16"
+        run: |
+          set -euo pipefail
+          export BASES="$WORK/bases"
+          mkdir -p "$BASES"
+          # Hata 255 döner: xargs kalanları başlatmadan durur.
+          list_tags() { # list_tags <anahtar> <imaj> → $BASES/<anahtar>.tags: satır başına "<anahtar> <imaj> <etiket>"
+            if ! crane ls "$CI_REGISTRY/$2" >"$BASES/$1.ls" 2>"$BASES/$1.err"; then
+              grep -q NAME_UNKNOWN "$BASES/$1.err" || { echo "::error::$2 etiketleri okunamadı: $(tail -n1 "$BASES/$1.err")"; exit 255; }
+              : >"$BASES/$1.ls"
+            fi
+            sed -nE "s|^(sha-[0-9a-f]{12})\$|$1 $2 \1|p" "$BASES/$1.ls" >"$BASES/$1.tags"
+          }
+          read_created() { # read_created <anahtar> <imaj> <etiket> → $BASES/<anahtar>.<etiket>: "<saniye.nanosaniye> <etiket>"
+            local f="$BASES/$1.$3" at
+            if ! crane config "$CI_REGISTRY/$2:$3" >"$f.json" 2>"$f.err"; then
+              if grep -q MANIFEST_UNKNOWN "$f.err"; then return; fi # etiket bu arada silinmiş
+              echo "::error::$2:$3 okunamadı: $(tail -n1 "$f.err")"
+              exit 255
+            fi
+            at="$(jq -r '(.created // "0001-01-01T00:00:00Z"),
+                (.config.Labels // {} | .["org.opencontainers.image.created"] // .["org.label-schema.build-date"] // empty)
+                | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T"))' "$f.json" 2>/dev/null | date -u -f - +%s.%N 2>/dev/null | sort -n | tail -n1)" || true
+            echo "${at:-okunamadı} $3" >"$f.created"
+          }
+          export -f list_tags read_created
+          start="$EPOCHREALTIME"
+          cut -f1,2 "$WORK/plan.tsv" | xargs -P "$READERS" -n 2 bash -c 'set -euo pipefail; list_tags "$@"' _
+          cat "$BASES"/*.tags | xargs -r -P "$READERS" -n 3 bash -c 'set -euo pipefail; read_created "$@"' _
+          echo "$(cat "$BASES"/*.tags | wc -l) etiketin created zamanı $(( (${EPOCHREALTIME/[.,]/} - ${start/[.,]/}) / 1000 )) ms'de okundu"
+
+          git rev-list HEAD >"$WORK/history"
+          : >"$WORK/bases.tsv"
+          while IFS=$'\t' read -r key image _ _; do
+            find "$BASES" -name "$key.sha-*.created" -exec cat {} + | LC_ALL=C sort -k1,1n -k2,2 >"$BASES/$key.sorted"
+            newest="$(tail -n1 "$BASES/$key.sorted" | cut -d' ' -f2)"
+            commit=""
+            if [[ -z "$newest" ]]; then
+              why="kayıtta sha- etiketi yok"
+            elif grep -q '^okunamadı' "$BASES/$key.sorted"; then
+              why="$(grep -m1 '^okunamadı' "$BASES/$key.sorted" | cut -d' ' -f2) etiketinin created zamanı okunamadı"
+            else
+              why="en yeni etiket $newest HEAD'in geçmişinde değil"
+              commit="$(grep "^${newest#sha-}" "$WORK/history" || true)"
+              if [[ ! "$commit" =~ ^[0-9a-f]{40,64}$ ]]; then commit=""; fi
+            fi
+            if [[ -n "$commit" ]]; then
+              echo "$image: taban $commit"
+              printf '%s\t%s\t%s\n' "$key" "$image" "$commit" >>"$WORK/bases.tsv"
+            else
+              echo "$image: taban yok, derlenecek ($why)"
+            fi
+          done <"$WORK/plan.tsv"
+          rm -rf "$BASES"
+
+          # env -i yalnız değişkenleri temizler (kimlik yolları, jetonlar, GITHUB_ENV/OUTPUT/PATH geçmez); yalıtım değildir,
+          # komut deponun kendi kodu sayılır.
+          clean="$RUNNER_TEMP/affected"
+          mkdir -p "$clean/home" "$clean/tmp"
+          jq -Rn '[inputs | split("\t") | {key: .[1], value: .[2]}] | from_entries' "$WORK/bases.tsv" >"$clean/bases.json"
+          env -i PATH="$PATH" HOME="$clean/home" TMPDIR="$clean/tmp" LANG=C.UTF-8 CI=true \
+            GITHUB_WORKSPACE="$GITHUB_WORKSPACE" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_SHA="$GITHUB_SHA" \
+            BASES_FILE="$clean/bases.json" bash -euo pipefail -c "$AFFECTED_COMMAND" >"$WORK/affected.json" </dev/null ||
+            { echo "::error::affected-command başarısız"; exit 1; }
+          rm -rf "$clean"
+          jq -se 'length == 1 and (.[0] | type == "array" and all(.[];
+              type == "object" and ([.app, .component, .package] | all(type == "string")) and
+              (.app + "/" + .component | test("\\A[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*\\z")) and
+              (.package | test("\\A[A-Za-z0-9@][A-Za-z0-9@/._-]*\\z"))))' "$WORK/affected.json" >/dev/null 2>&1 ||
+            { echo "::error::affected-command stdout'u [{\"app\", \"component\", \"package\"}] dizisi olmalı (boşsa [])"
+              echo "gelen (ilk 300 bayt): $(head -c 300 "$WORK/affected.json" | jq -Rs .)"; exit 1; }
+          jq -r '.[] | [.app + "/" + .component, .package] | @tsv' "$WORK/affected.json" >"$WORK/packages.tsv"
+
+          cut -f1 "$WORK/packages.tsv" | sort -u | while IFS= read -r image; do
+            cut -f2 "$WORK/plan.tsv" | grep -qxF -- "$image" ||
+              echo "::warning::affected-command $image diyor ama images listesinde yok; atlandı"
+          done
+          awk -F'\t' 'FILENAME == ARGV[1] { hit[$1] = 1; next } !($2 in hit) { print $1 "\tsha-" substr($3, 1, 12) }' \
+            "$WORK/packages.tsv" "$WORK/bases.tsv" >"$WORK/skip.tsv"
+          echo "değişmeyen imaj: $(wc -l <"$WORK/skip.tsv")/$(wc -l <"$WORK/plan.tsv")"
+          if [[ ! -s "$WORK/packages.tsv" ]]; then
+            note="Değişen yok"
+            baseless=$(( $(wc -l <"$WORK/plan.tsv") - $(wc -l <"$WORK/bases.tsv") ))
+            if (( baseless > 0 )); then note+="; tabanı olmayan $baseless imaj yine de derlenir"; fi
+            echo "::notice::$note (affected-command: [])"
+            echo "**$note.**" >>"$GITHUB_STEP_SUMMARY"
+          fi
 
       # sha- etiketi olan imaja dokunulmaz. Yalnız hazir- etiketi olan: release: true ise sıraya "etiketle" diye girer
       # (derlenmez), false ise işi bitmiştir. İkisi de yoksa derlenir. "Yok" yalnız kaydın 404'üdür: kayda ulaşılamazsa iş
@@ -316,6 +438,12 @@ jobs:
                 fi
                 continue
               fi
+            fi
+            if [[ -s "$WORK/skip.tsv" ]] && base="$(awk -F'\t' -v k="$key" '$1 == k { print $2; ok = 1 } END { exit !ok }' "$WORK/skip.tsv")"; then
+              echo "$image değişmedi ($base); derlenmiyor"
+              echo "$base" >"$WORK/$key.tag"
+              echo "değişmedi" >"$WORK/$key.state"
+              continue
             fi
             printf '%s\t%s\t%s\t%s\n' "$key" "$image" "$target" "$severity" >>"$WORK/missing.tsv"
           done <"$WORK/plan.tsv"
@@ -440,6 +568,18 @@ jobs:
           if [[ "$mode" == oci ]]; then mkdir -p "$oci"; args+=(--allow "fs.write=$oci"); fi
           if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then args+=(--set "*.args.SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"); fi
           while IFS= read -r a; do if [[ -n "$a" ]]; then args+=(--set "*.args.$a"); fi; done <<<"$BUILD_ARGS"
+          # PACKAGES: derlenecek imajların paketleri. Komutun adını vermediği (tabansız) bir imaj da derlenecekse paketi
+          # bilinmez: PACKAGES verilmez, Dockerfile affected-command'sız koşudaki gibi hepsini derler.
+          if [[ -n "$AFFECTED_COMMAND" ]]; then
+            unnamed="$(awk -F'\t' 'FILENAME == ARGV[1] { hit[$1] = 1; next } !($2 in hit) { print $2 }' "$WORK/packages.tsv" "$WORK/missing.tsv")"
+            if [[ -n "$unnamed" ]]; then
+              echo "::warning::affected-command tabanı olmayan imajın paketini vermedi, bütün paketler derlenecek: ${unnamed//$'\n'/ }"
+            else
+              packages="$(awk -F'\t' 'FILENAME == ARGV[1] { hit[$2] = 1; next } $1 in hit { print $2 }' "$WORK/missing.tsv" "$WORK/packages.tsv" | sort -u | paste -sd' ')"
+              echo "PACKAGES=$packages"
+              args+=(--set "*.args.PACKAGES=$packages")
+            fi
+          fi
           # BUILD_ARGS'tan sonra: aynı ad iki kez verilirse sonuncusu geçerlidir.
           args+=(--set "*.args.BUILDKIT_CACHE_MOUNT_NS=$CACHE_NS"
                  --set "*.args.BUILDKIT_SANDBOX_HOSTNAME=$CACHE_KIND-build")
@@ -622,6 +762,7 @@ jobs:
           set -euo pipefail
           : >"$WORK/tagged.tsv"
           total=0
+          unchanged=0
           rows=""
           while IFS=$'\t' read -r key image _ _; do
             total=$((total + 1))
@@ -631,6 +772,7 @@ jobs:
             case "$state" in
               etiketlendi) result="etiketlendi" ;;
               var) result="etiketi zaten vardı ($(<"$WORK/$key.tag"))" ;;
+              değişmedi) result="değişmedi ($(<"$WORK/$key.tag"))"; unchanged=$((unchanged + 1)) ;;
               *) result="**ETİKETLENMEDİ** ($state)"; echo "::error::$image etiketlenmedi: $state" ;;
             esac
             if [[ "$state" == etiketlendi || "$state" == var ]]; then
@@ -639,13 +781,15 @@ jobs:
             rows+="| \`$image\` | $result | $vulns | \`${digest:--}\` |"$'\n'
           done <"$WORK/plan.tsv"
           tagged="$(wc -l <"$WORK/tagged.tsv")"
+          same=""
+          if (( unchanged > 0 )); then same=", $unchanged değişmedi"; fi
           {
-            echo "### $TAG: $tagged/$total imaj etiketli"
+            echo "### $TAG: $tagged/$total imaj etiketli$same"
             echo
             echo "| İmaj | Sonuç | Trivy | Digest |"
             echo "|---|---|---|---|"
             printf '%s' "$rows"
-            if (( tagged < total )); then
+            if (( tagged + unchanged < total )); then
               echo
               echo "Trivy kapısında kalan imaj için taban imajı ya da bağımlılığı güncelle, ya da gerekçeyle .trivyignore'a ekle. İşi yeniden çalıştırmak yalnız etiketi eksik imajları derler."
             fi
@@ -653,8 +797,44 @@ jobs:
           if [[ "$RELEASE" != true ]]; then
             echo "Yalnız hazırlandı: Kargo $READY_TAG etiketini görmez. Yayımlamak için aynı commit'te release: true." >>"$GITHUB_STEP_SUMMARY"
           fi
-          echo "etiketli: $tagged/$total"
+          echo "etiketli: $tagged/$total$same"
           {
             echo "tag=$TAG"
             echo "images=$(jq -Rnc '[inputs | split("\t") | {image: .[0], digest: .[1], tag: .[2]}]' "$WORK/tagged.tsv")"
           } >>"$GITHUB_OUTPUT"
+
+      # Uygulama (<uygulama>/…) başına tek istek, bütün imajlar bittikten sonra: Kargo'nun o uygulamayı izleyen taraması hemen
+      # başlar (istek imaj seçmez, terfi başlatmaz). Yalnız bu çalıştırmada sha- alan imajı olan uygulama için; bir imajı
+      # düşen uygulamaya haber verilmez (eski ve yeni imajı karıştıran Freight'i hızlandırmasın). Adres gizlidir ve runner'daki
+      # dosyadan okunur: curl'e -K ile verilir, hata iletisi basılmaz. Dosya yoksa atlanır; hata işi düşürmez, yedek Kargo'nun
+      # aralıklı taramasıdır. Alıcıya hiç ulaşılamazsa kalan uygulamalar denenmez.
+      - name: Kargo'ya haber
+        if: ${{ !cancelled() && env.PUBLISH == 'true' && inputs.release }}
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          f="${CI_KARGO_WEBHOOK_URL_FILE:-}"
+          if [[ ! -s "$f" ]]; then echo "Kargo tetiği yok, aralıklı tarama bulur"; exit 0; fi
+          declare -A image_of=() failed=()
+          while IFS=$'\t' read -r key image _ _; do
+            case "$(cat "$WORK/$key.state" 2>/dev/null || true)" in
+              etiketlendi) image_of["${image%%/*}"]="$image" ;;
+              var | değişmedi) ;;
+              *) failed["${image%%/*}"]=1 ;;
+            esac
+          done <"$WORK/plan.tsv"
+          for app in "${!image_of[@]}"; do
+            if [[ -n "${failed[$app]:-}" ]]; then
+              echo "$app: etiketlenmeyen imajı var, haber verilmedi; aralıklı tarama bulur"
+              continue
+            fi
+            code="$(printf 'url = "%s"\n' "$(cat "$f")" | curl -K - -sS -o /dev/null -w '%{http_code}' --max-time 10 --retry 2 \
+              -H 'Content-Type: application/json' -d "{\"image\":\"$CI_REGISTRY/${image_of[$app]}\"}" 2>/dev/null)" || code=000
+            if [[ "$code" == 200 ]]; then
+              echo "Kargo tetiklendi: $app"
+            else
+              echo "::warning::$app: Kargo tetiklenemedi (HTTP $code), aralıklı tarama bulur"
+              if [[ "$code" == 000 ]]; then break; fi
+            fi
+          done
