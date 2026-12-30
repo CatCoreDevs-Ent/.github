@@ -212,7 +212,7 @@ gitleaks → TEK docker buildx bake (test aşaması + bütün imajlar) → etike
   `sha-<12>`'yi izlediği için hiçbir ortama gitmez. Aşağıda.
 - **Girdiler** `build-image.yml` ile aynı anlamda: `context`, `dockerfile`, `platform`, `build-args`, `test-target`, `push`,
   `timeout-minutes`, `private-repos`, `created-from-commit`, `registry-oidc`, `npm-github-packages`. `test-command` yok.
-  Ek girdi: `release` (varsayılan `true`). Çıktılar: `images` (JSON: `[{image, digest, tag}]`) ve `tag`.
+  Ek girdiler: `release` (varsayılan `true`), `affected-command`. Çıktılar: `images` (JSON: `[{image, digest, tag}]`) ve `tag`.
 - **`build-args` ortaktır, imaj başına verilemez:** ortak aşama ancak bütün hedeflerde aynıysa bir kez koşar. İmajlar arası
   fark Dockerfile aşamasında olur (`FROM runtime AS api` / `COPY --from=build /out/api …`).
 - **`registry-oidc`:** Zot kuralı iş akışının adını da denetler; `build-images.yml` için ayrıca açılmalı (platform işi).
@@ -225,6 +225,30 @@ RUN --mount=type=cache,id=sira-1,target=/sira,sharing=locked  <ağır komut>
 FROM install AS build-web
 RUN --mount=type=cache,id=sira-2,target=/sira,sharing=locked  <ağır komut>
 ```
+
+### Yalnız değişen imajlar (`affected-command`)
+
+```yaml
+    with:
+      affected-command: python3 ci/affected.py
+      images: |
+        shop/api      api
+        shop/worker   worker
+```
+
+1. Hat tam git geçmişiyle checkout eder ve her imajın **tabanını** bulur: kayıttaki `sha-<12>` etiketlerinden `HEAD`'in
+   geçmişinde en yeni olan commit (`hazir-` sayılmaz).
+2. Komut repo kökünde koşar. `BASES_FILE` tabanları gösterir: `{"shop/api": "<40 haneli commit>"}`; tabanı olmayan imaj
+   dosyada yoktur. Etkilenenleri stdout'a yazar (günlük için stderr): `[{"app": "shop", "component": "api", "package": "api-service"}]`.
+3. Yalnız o imajlar derlenir; aşama ve seviye `images` satırından gelir. Paketler boşlukla ayrılıp `PACKAGES` build-arg'ı olur.
+   `[]` ise hiçbir şey derlenmez, iş yeşil biter. Değişmeyen imaj yeni etiket almaz, eski `sha-` etiketiyle kalır.
+
+- **Tabanı olmayan imaj** komut ne derse desin derlenir. Komut onu listelemezse paketi bilinmez: `PACKAGES` hiç verilmez, uyarı
+  basılır. Dockerfile `PACKAGES` boşken **bütün** paketleri derlemeli.
+- `images` listesinde olmayan imaj uyarıyla atlanır. Komut hata verir ya da çıktısı bozuk olursa iş durur.
+- Komut temiz ortamla koşar: jeton, kimlik yolu ve `GITHUB_ENV`/`GITHUB_OUTPUT` geçmez. Runner'da `python3` (3.12), `jq` ve
+  `git` var; Docker, Node ve Rust yok.
+- Tam geçmiş `.git`'i büyütür: `.dockerignore`'da `.git` olmalı.
 
 ### Önce hazırla, sonra yayımla (`release`)
 
