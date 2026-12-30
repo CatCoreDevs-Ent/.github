@@ -20,6 +20,12 @@ name: build-images
 # düşerse yalnız o etiketlenmez, ötekiler yayımlanır, iş kırmızı biter; özet hangi imajların etiketlendiğini yazar.
 # Aynı commit yeniden çalıştırılırsa yalnız etiketi eksik imajlar derlenir; var olan etiket taşınmaz.
 #
+# Önceden hazırlama (release: false): akış aynıdır, son etiket hazir-<12> olur. Kargo yalnız sha-<12>'yi görür: imaj kayıtta
+# bekler, hiçbir ortama gitmez. Aynı commit release: true ile çalıştırılınca hazir-<12>'si olan imaj yeniden derlenmez:
+# imzası, tarama kapısı ve commit'i doğrulanır, aynı digest'e sha-<12> eklenir. Doğrulanmayan imaj sha- almaz, yeniden de
+# derlenmez (hazir- yalnız imzadan sonra konur; imzasızı kurcalanmış demektir). İki çalıştırma da varsayılan dalın aynı
+# commit'inde olmalı: dal ilerlediyse yeni commit baştan derlenir.
+#
 # Ortak aşama neden bir kez koşar: BuildKit aynı anda süren derlemelerin aynı adımını birleştirir (--no-cache ile de).
 # Bunun için hedefler arasında yalnız aşama ve çıktı farklıdır: context, Dockerfile, build-args, sırlar ve önbellek ad alanı
 # ortaktır. Bu yüzden imaj başına build-arg YOK; imajlar arası fark Dockerfile aşamasındadır. Derlemeler arasında
@@ -59,6 +65,10 @@ on:
         description: "false: hiç yayımlama (sadece test + build). true olsa da sadece varsayılan dalda yayımlanır"
         type: boolean
         default: true
+      release:
+        description: "true: sha-<12> (Kargo görür, staging'e terfi eder); aynı commit'in hazir-<12> imajı varsa derlemeden, doğrulayıp etiketler. false: yalnız hazırla, hazir-<12> (Kargo görmez)"
+        type: boolean
+        default: true
       timeout-minutes:
         description: "İşin süre sınırı (bütün imajlar tek işte)"
         type: number
@@ -81,10 +91,10 @@ on:
         default: false
     outputs:
       images:
-        description: "Etiketli imajlar, JSON dizi: [{image, digest, tag}] (bu çalıştırmada etiketlenenler ve etiketi zaten olanlar); yayımlanmadıysa []"
+        description: "Etiketli imajlar, JSON dizi: [{image, digest, tag}], tag imajın kendi etiketi (bu çalıştırmada etiketlenenler ve etiketi zaten olanlar); yayımlanmadıysa []"
         value: ${{ jobs.build.outputs.images }}
       tag:
-        description: "sha-<12>; yayımlanmadıysa boş"
+        description: "Bu çalıştırmanın etiketi: sha-<12> ya da (release: false) hazir-<12>; yayımlanmadıysa boş"
         value: ${{ jobs.build.outputs.tag }}
 
 # Workflow düzeyinde permissions yok: işin GITHUB_TOKEN'ı çağıran işin izinleriyle gelir (build-image.yml'deki gerekçe).
@@ -130,6 +140,7 @@ jobs:
       BUILD_ARGS: ${{ inputs.build-args }}
       TEST_TARGET: ${{ inputs.test-target }}
       PUSH_INPUT: ${{ inputs.push }}
+      RELEASE: ${{ inputs.release }}
       PRIVATE_REPOS: ${{ inputs.private-repos }}
       NPM_GITHUB_PACKAGES: ${{ inputs.npm-github-packages }}
       REGISTRY_OIDC: ${{ inputs.registry-oidc }}
@@ -200,19 +211,23 @@ jobs:
           fi
           kind=branch; ns="branch/$GITHUB_REPOSITORY"
           if [[ "$publish" == true ]]; then kind=release; ns="release/$GITHUB_REPOSITORY/$(openssl rand -hex 16)"; fi
+          tag="sha-${GITHUB_SHA:0:12}"
+          if [[ "$RELEASE" != true ]]; then tag="hazir-${GITHUB_SHA:0:12}"; fi
           {
             echo "PUBLISH=$publish"
             echo "CACHE_KIND=$kind"
             echo "DOCKERFILE=${DOCKERFILE:-$CONTEXT/Dockerfile}"
             echo "CACHE_NS=$ns"
-            echo "TAG=sha-${GITHUB_SHA:0:12}"
+            echo "TAG=$tag"
+            echo "RELEASE_TAG=sha-${GITHUB_SHA:0:12}"
+            echo "READY_TAG=hazir-${GITHUB_SHA:0:12}"
             echo "TOOLS=$RUNNER_TEMP/bin"
             echo "WORK=$WORK"
             echo "TRIVY_CACHE_DIR=$RUNNER_TEMP/trivy"
             echo "DEP_REPOS=$(IFS=,; echo "${dep_repos[*]}")"
           } >>"$GITHUB_ENV"
           echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
-          echo "$n imaj, etiket=sha-${GITHUB_SHA:0:12} yayım=$publish (ref=$GITHUB_REF, varsayılan dal=$DEFAULT_BRANCH)"
+          echo "$n imaj, etiket=$tag yayım=$publish (ref=$GITHUB_REF, varsayılan dal=$DEFAULT_BRANCH)"
           cut -f2- "$WORK/plan.tsv"
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -267,32 +282,50 @@ jobs:
           chmod 0755 "$TOOLS/zot"
           ls "$TOOLS"
 
-      # Etiketi olan imaj yeniden derlenmez, etiketi taşınmaz (yeniden çalıştırma yalnız eksikleri derler). "Yok" yalnız
-      # kaydın 404'üdür: kayda ulaşılamazsa iş durur, var olan etiketin üstüne yazılmaz.
-      # İmajın durumu: $WORK/<anahtar>.state (var, etiketlendi ya da düştüğü adım) ve .digest.
+      # sha- etiketi olan imaja dokunulmaz. Yalnız hazir- etiketi olan: release: true ise sıraya "etiketle" diye girer
+      # (derlenmez), false ise işi bitmiştir. İkisi de yoksa derlenir. "Yok" yalnız kaydın 404'üdür: kayda ulaşılamazsa iş
+      # durur, var olan etiketin üstüne yazılmaz.
+      # İmajın durumu: $WORK/<anahtar>.state (var, etiketlendi ya da kaldığı adım), .digest ve .tag.
       - name: Etiketi eksik imajlar
         id: existing
         run: |
           set -euo pipefail
+          lookup() { # lookup <imaj> <etiket> → digest; etiket yoksa boş; kayda ulaşılamazsa hata
+            crane digest "$CI_REGISTRY/$1:$2" 2>"$WORK/err" && return
+            grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN' "$WORK/err" && return
+            echo "::error::$1:$2 var mı anlaşılamadı: $(tail -n1 "$WORK/err")" >&2
+            return 1
+          }
           : >"$WORK/missing.tsv"
+          : >"$WORK/ready.tsv"
           while IFS=$'\t' read -r key image target severity; do
             if [[ "$PUBLISH" == true ]]; then
-              ref="$CI_REGISTRY/$image:$TAG"
-              if digest="$(crane digest "$ref" 2>"$WORK/err")"; then
-                echo "::notice::$ref zaten var ($digest); derlenmiyor"
+              found="$RELEASE_TAG"
+              digest="$(lookup "$image" "$RELEASE_TAG")"
+              if [[ -z "$digest" ]]; then found="$READY_TAG"; digest="$(lookup "$image" "$READY_TAG")"; fi
+              if [[ -n "$digest" ]]; then
                 echo "$digest" >"$WORK/$key.digest"
-                echo "var" >"$WORK/$key.state"
+                if [[ "$RELEASE" == true && "$found" == "$READY_TAG" ]]; then
+                  echo "$image:$found hazır ($digest); derlenmeyecek, doğrulanıp etiketlenecek"
+                  echo "hazır, sha- etiketi eklenmedi" >"$WORK/$key.state"
+                  printf '%s\t%s\t%s\t%s\n' "$key" "$image" "$target" "$severity" >>"$WORK/ready.tsv"
+                else
+                  echo "::notice::$CI_REGISTRY/$image:$found zaten var ($digest); derlenmiyor"
+                  echo "$found" >"$WORK/$key.tag"
+                  echo "var" >"$WORK/$key.state"
+                fi
                 continue
-              elif ! grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN' "$WORK/err"; then
-                echo "::error::$ref var mı anlaşılamadı: $(tail -n1 "$WORK/err")"
-                exit 1
               fi
             fi
             printf '%s\t%s\t%s\t%s\n' "$key" "$image" "$target" "$severity" >>"$WORK/missing.tsv"
           done <"$WORK/plan.tsv"
           missing="$(wc -l <"$WORK/missing.tsv")"
-          echo "missing=$missing" >>"$GITHUB_OUTPUT"
-          echo "derlenecek imaj: $missing"
+          ready="$(wc -l <"$WORK/ready.tsv")"
+          {
+            echo "missing=$missing"
+            echo "ready=$ready"
+          } >>"$GITHUB_OUTPUT"
+          echo "derlenecek imaj: $missing, hazırdan etiketlenecek: $ready"
 
       - name: Sır taraması (gitleaks)
         if: steps.existing.outputs.missing != '0'
@@ -433,14 +466,66 @@ jobs:
           fi
           rm -rf "$BUILD_SECRETS"
 
-      # İmaj başına tek betik (sign-image), PARALLEL kadarı aynı anda. Biri düşerse ötekiler sürer; xargs sonda hata verir.
-      # Trivy veritabanı bir kez iner; her imajın önbellek dizini ayrıdır (Trivy'nin tarama önbelleğini tek süreç açabilir),
-      # veritabanlarına bağ verilir. Java veritabanı yalnız jar'lı imaj varsa, kilit altında bir kez iner.
+      # İmaj başına tek betik, PARALLEL kadarı aynı anda: derlenen imaja sign-image (tara, imzala, etiketle), hazır imaja
+      # release-image (doğrula, etiketle). Biri düşerse ötekiler sürer; xargs sonda hata verir.
+      # Kapı seviyesi imzanın notundadır (trivy-kapisi=CRITICAL ya da HIGH+CRITICAL): imza kapıdan sonra atılır, böylece
+      # imajın hangi kapıdan geçtiği sonradan da kanıtlanır.
+      # Trivy veritabanı bir kez iner; her imajın önbellek dizini ayrıdır, veritabanlarına bağ verilir (tarama önbelleğini tek
+      # süreç açabilir; ayrı dizin, --cache-backend memory'den farklı olarak kapı çağrısında imajı yeniden taratmaz). Java veritabanı yalnız jar'lı imaj varsa, kilit altında bir kez iner.
       # İmza ve kapının gerekçeleri: build-image.yml "Trivy" ve "cosign imza ve SBOM".
       - name: Trivy, imza, SBOM ve etiket
-        if: env.PUBLISH == 'true' && steps.existing.outputs.missing != '0'
+        if: env.PUBLISH == 'true' && (steps.existing.outputs.missing != '0' || steps.existing.outputs.ready != '0')
         run: |
           set -euo pipefail
+          # İki betiğin ortak son adımı: tag-image <anahtar> <imaj> <digest>. Etiket bu arada konduysa (aynı commit'in başka
+          # çalıştırması) onunki kalır.
+          cat >"$TOOLS/tag-image" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          key="$1"; ref="$CI_REGISTRY/$2"; digest="$3"
+          echo "etiket" >"$WORK/$key.state"
+          result="etiketlendi"
+          if now="$(crane digest "$ref:$TAG" 2>/dev/null)"; then
+            echo "::notice::$ref:$TAG bu arada başka bir çalıştırmada etiketlendi ($now); taşınmadı"
+            echo "$now" >"$WORK/$key.digest"
+            result="var"
+          else
+            zot crane tag "$ref@$digest" "$TAG"
+            [[ "$(crane digest "$ref:$TAG")" == "$digest" ]] || { echo "::error::$ref:$TAG başka digest'i gösteriyor"; exit 1; }
+            echo "etiketlendi: $ref:$TAG"
+          fi
+          echo "$TAG" >"$WORK/$key.tag"
+          echo "$result" >"$WORK/$key.state"
+          EOF
+
+          # Hazır imaj: imza ve SBOM bu hattın anahtarıyla, imzadaki kapı bugün istenen seviyede ya da daha sıkı, imaj bu
+          # reponun bu commit'inden (etiketler digest'in, yani imzanın içinde). Biri tutmazsa sha- etiketi konmaz.
+          cat >"$TOOLS/release-image" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          IFS=$'\t' read -r key image _ severity < <(awk -F'\t' -v k="$1" '$1 == k' "$WORK/ready.tsv")
+          digest="$(<"$WORK/$key.digest")"
+          ref="$CI_REGISTRY/$image@$digest"
+          refuse() {
+            echo "hazır imaj doğrulanmadı: $1" >"$WORK/$key.state"
+            echo "::error::$ref: $1; $TAG konmadı"
+            exit 1
+          }
+          v=(--timeout 15m --key "$WORK/cosign.pub" --insecure-ignore-tlog=true)
+          # Belirleyici olan kapı notlu doğrulamadır: notsuz verify, aynı anahtarla atılmış SBOM'u da imza sayar.
+          cosign verify "${v[@]}" "$ref" >/dev/null || refuse "imza yok, geçersiz ya da okunamadı"
+          if ! cosign verify "${v[@]}" -a trivy-kapisi=HIGH+CRITICAL "$ref" >/dev/null 2>&1; then
+            [[ "$severity" == CRITICAL ]] || refuse "imzada $severity kapısı yok"
+            cosign verify "${v[@]}" -a trivy-kapisi=CRITICAL "$ref" >/dev/null || refuse "imzada Trivy kapısı yok"
+          fi
+          cosign verify-attestation "${v[@]}" --type cyclonedx "$ref" >/dev/null || refuse "SBOM yok, imzası geçersiz ya da okunamadı"
+          crane config "$ref" | jq -e --arg s "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --arg r "$GITHUB_SHA" '
+            .config.Labels | .["org.opencontainers.image.source"] == $s and .["org.opencontainers.image.revision"] == $r' >/dev/null ||
+            refuse "imaj bu reponun bu commit'inden değil"
+          echo "imza, Trivy kapısı, SBOM ve commit doğrulandı: $ref"
+          tag-image "$key" "$image" "$digest"
+          EOF
+
           cat >"$TOOLS/sign-image" <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
@@ -492,7 +577,9 @@ jobs:
           COSIGN_PASSWORD="$(cat "$CI_COSIGN_PASSWORD_FILE")"
           export COSIGN_PASSWORD
           sc=(--yes --timeout 15m --key "$CI_COSIGN_KEY" --signing-config "$WORK/signing-config.json")
-          zot cosign sign "${sc[@]}" "$ref@$digest"
+          gate=CRITICAL
+          if [[ "$severity" != CRITICAL ]]; then gate=HIGH+CRITICAL; fi
+          zot cosign sign "${sc[@]}" -a "trivy-kapisi=$gate" "$ref@$digest"
           zot cosign attest "${sc[@]}" --type cyclonedx --predicate "$d/sbom.cdx.json" "$ref@$digest"
           unset COSIGN_PASSWORD
           v=(--timeout 15m --key "$WORK/cosign.pub" --insecure-ignore-tlog=true)
@@ -500,40 +587,32 @@ jobs:
           cosign verify-attestation "${v[@]}" --type cyclonedx "$ref@$digest" >/dev/null
           echo "imza ve SBOM doğrulandı: $ref@$digest"
 
-          state "etiket"
-          # Aynı commit'in başka bir çalıştırması bu arada etiketlediyse onunki kalır.
-          if now="$(crane digest "$ref:$TAG" 2>/dev/null)"; then
-            echo "::notice::$ref:$TAG bu arada başka bir çalıştırmada etiketlendi ($now); taşınmadı"
-            echo "$now" >"$WORK/$key.digest"
-            state "var"
-            exit 0
-          fi
-          zot crane tag "$ref@$digest" "$TAG"
-          [[ "$(crane digest "$ref:$TAG")" == "$digest" ]] || { echo "::error::$ref:$TAG başka digest'i gösteriyor"; exit 1; }
-          state "etiketlendi"
-          echo "etiketlendi: $ref:$TAG"
+          tag-image "$key" "$image" "$digest"
           EOF
-          chmod 0755 "$TOOLS/sign-image"
+          chmod 0755 "$TOOLS/tag-image" "$TOOLS/release-image" "$TOOLS/sign-image"
 
-          for n in 1 2 3; do
-            if trivy image --quiet --download-db-only; then break; fi
-            if (( n == 3 )); then echo "::error::Trivy veritabanı indirilemedi"; exit 1; fi
-            sleep 5
-          done
+          if [[ -s "$WORK/missing.tsv" ]]; then
+            for n in 1 2 3; do
+              if trivy image --quiet --download-db-only; then break; fi
+              if (( n == 3 )); then echo "::error::Trivy veritabanı indirilemedi"; exit 1; fi
+              sleep 5
+            done
+          fi
           cosign signing-config create --out "$WORK/signing-config.json"
           COSIGN_PASSWORD="$(cat "$CI_COSIGN_PASSWORD_FILE")" cosign public-key --key "$CI_COSIGN_KEY" >"$WORK/cosign.pub"
           echo "açık anahtar sha256: $(sha256sum <"$WORK/cosign.pub" | cut -d' ' -f1)"
 
           # Günlükler karışmasın: her imajın çıktısı bitince tek grup olarak basılır.
           # shellcheck disable=SC2016
-          cut -f1 "$WORK/missing.tsv" | xargs -P "$PARALLEL" -I{} bash -c '
+          { sed 's/\t.*/ sign-image/' "$WORK/missing.tsv"; sed 's/\t.*/ release-image/' "$WORK/ready.tsv"; } |
+            xargs -P "$PARALLEL" -L1 bash -c '
             start=$SECONDS; rc=0
-            sign-image "$1" >"$WORK/$1.log" 2>&1 || rc=$?
+            "$2" "$1" >"$WORK/$1.log" 2>&1 || rc=$?
             exec 9>"$WORK/print.lock"; flock 9
             echo "::group::$1: $(cat "$WORK/$1.state") ($((SECONDS - start)) sn)"
             cat "$WORK/$1.log"
             echo "::endgroup::"
-            exit "$rc"' _ {}
+            exit "$rc"' _
 
       # Hata olsa da (always) yazılır: hangi imaj etiketli, hangisi nerede kaldı.
       - name: Özet
@@ -551,11 +630,11 @@ jobs:
             vulns="$(cat "$WORK/$key.vulns" 2>/dev/null || echo "-")"
             case "$state" in
               etiketlendi) result="etiketlendi" ;;
-              var) result="etiketi zaten vardı" ;;
+              var) result="etiketi zaten vardı ($(<"$WORK/$key.tag"))" ;;
               *) result="**ETİKETLENMEDİ** ($state)"; echo "::error::$image etiketlenmedi: $state" ;;
             esac
             if [[ "$state" == etiketlendi || "$state" == var ]]; then
-              printf '%s\t%s\n' "$CI_REGISTRY/$image" "$digest" >>"$WORK/tagged.tsv"
+              printf '%s\t%s\t%s\n' "$CI_REGISTRY/$image" "$digest" "$(<"$WORK/$key.tag")" >>"$WORK/tagged.tsv"
             fi
             rows+="| \`$image\` | $result | $vulns | \`${digest:--}\` |"$'\n'
           done <"$WORK/plan.tsv"
@@ -571,8 +650,11 @@ jobs:
               echo "Trivy kapısında kalan imaj için taban imajı ya da bağımlılığı güncelle, ya da gerekçeyle .trivyignore'a ekle. İşi yeniden çalıştırmak yalnız etiketi eksik imajları derler."
             fi
           } >>"$GITHUB_STEP_SUMMARY"
+          if [[ "$RELEASE" != true ]]; then
+            echo "Yalnız hazırlandı: Kargo $READY_TAG etiketini görmez. Yayımlamak için aynı commit'te release: true." >>"$GITHUB_STEP_SUMMARY"
+          fi
           echo "etiketli: $tagged/$total"
           {
             echo "tag=$TAG"
-            echo "images=$(jq -Rnc --arg tag "$TAG" '[inputs | split("\t") | {image: .[0], digest: .[1], tag: $tag}]' "$WORK/tagged.tsv")"
+            echo "images=$(jq -Rnc '[inputs | split("\t") | {image: .[0], digest: .[1], tag: .[2]}]' "$WORK/tagged.tsv")"
           } >>"$GITHUB_OUTPUT"
