@@ -5,7 +5,8 @@ Org'un ortak GitHub ayarları. `profile/README.md` org sayfasında görünür.
 ## Ortak imaj hattı: `.github/workflows/build-image.yml`
 
 Reusable workflow (`workflow_call`). Uygulama repoları commit SHA'sıyla sabitleyerek çağırır; hazır şablon
-`workflow-templates/app-ci.yml` (Actions → New workflow → "CatCore uygulama CI'ı").
+`workflow-templates/app-ci.yml` (Actions → New workflow → "CatCore uygulama CI'ı"). Bir repodan çok imaj:
+[tek derleme, çok imaj](#tek-derleme-çok-imaj-githubworkflowsbuild-imagesyml-v180).
 
 ```
 gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build (uzak BuildKit)
@@ -179,3 +180,82 @@ sırası böylece build sırasını değil commit sırasını izler.
 - Committer zamanı eski bir commit (eski dalın fast-forward'ı) ya da geçişteki ilk build, önceki imajın build
   zamanlı `created`'ından eski görünebilir; o zaman Kargo yeni Freight çıkarmaz.
 - `ARG SOURCE_DATE_EPOCH` diyen Dockerfile değeri RUN ortamında da görür; demeyen görmez.
+
+## Tek derleme, çok imaj: `.github/workflows/build-images.yml` (v1.8.0)
+
+Aynı Dockerfile'dan birden çok imaj çıkaran repolar için: ortak derleme aşaması bir kez koşar, bütün imajlar tek işte
+yayımlanır. `build-image.yml` tek imajlı yol olarak aynen kalır.
+
+```yaml
+jobs:
+  images:
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+    with:
+      dockerfile: Dockerfile
+      test-target: test
+      # imaj          Dockerfile aşaması   [CRITICAL | HIGH,CRITICAL]
+      images: |
+        shop/api      api
+        shop/worker   worker
+        shop/web      web                  HIGH,CRITICAL
+```
+
+```
+gitleaks → TEK docker buildx bake (test aşaması + bütün imajlar) → etiketsiz push
+  → imaj başına, 4'ü aynı anda: Trivy → cosign imza + SBOM → doğrulama → etiket sha-<12>
+```
+
+- **Düşen imaj:** derleme ya da test düşerse hiçbir imaj etiketlenmez. Bir imaj taramada ya da imzada düşerse yalnız o
+  etiketlenmez, ötekiler yayımlanır, iş kırmızı biter; özetteki tablo her imajın sonucunu yazar.
+- **Yeniden çalıştırma:** yalnız etiketi eksik imajlar derlenir, var olan etiket taşınmaz. Registry'ye ulaşılamazsa iş durur.
+- **Önceden hazırlama:** `release: false` ile imajlar derlenir, taranır, imzalanır ve `hazir-<12>` etiketi alır; dağıtım yalnız
+  `sha-<12>`'yi izlediği için hiçbir ortama gitmez. Aşağıda.
+- **Girdiler** `build-image.yml` ile aynı anlamda: `context`, `dockerfile`, `platform`, `build-args`, `test-target`, `push`,
+  `timeout-minutes`, `private-repos`, `created-from-commit`, `registry-oidc`, `npm-github-packages`. `test-command` yok.
+  Ek girdi: `release` (varsayılan `true`). Çıktılar: `images` (JSON: `[{image, digest, tag}]`) ve `tag`.
+- **`build-args` ortaktır, imaj başına verilemez:** ortak aşama ancak bütün hedeflerde aynıysa bir kez koşar. İmajlar arası
+  fark Dockerfile aşamasında olur (`FROM runtime AS api` / `COPY --from=build /out/api …`).
+- **`registry-oidc`:** Zot kuralı iş akışının adını da denetler; `build-images.yml` için ayrıca açılmalı (platform işi).
+- **BuildKit yükü:** `bake` birbirinden bağımsız aşamaların hepsini aynı anda başlatır. Ağır işi tek ortak `RUN`'da topla;
+  imaj başına ağır bir aşama kalıyorsa aynı anda koşanı kilitli önbellek bağıyla sınırla (aynı `id` = aynı sıra):
+
+```dockerfile
+FROM install AS build-api
+RUN --mount=type=cache,id=sira-1,target=/sira,sharing=locked  <ağır komut>
+FROM install AS build-web
+RUN --mount=type=cache,id=sira-2,target=/sira,sharing=locked  <ağır komut>
+```
+
+### Önce hazırla, sonra yayımla (`release`)
+
+```yaml
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Yayımla (sha-). Kapalıyken yalnız hazırlar (hazir-)"
+        type: boolean
+        default: false
+jobs:
+  images:
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+    with:
+      release: ${{ inputs.release }}
+      created-from-commit: true
+      images: |
+        shop/api      api
+        shop/worker   worker
+```
+
+1. `release: false`: derle → tara → imzala → `hazir-<12>`.
+2. **Aynı commit'te** `release: true`: derleme yok. Her imajın imzası, tarama kapısı, SBOM'u ve commit'i doğrulanır, aynı digest'e
+   `sha-<12>` eklenir. Hazırı olmayan imaj normal yoldan derlenir.
+
+- Doğrulanmayan hazır imaj `sha-` almaz ve yeniden derlenmez; iş kırmızı biter. Kapı seviyesi imzanın notundadır
+  (`trivy-kapisi`): `CRITICAL` ile hazırlanan imaj `HIGH,CRITICAL` isteyen yayından geçmez.
+- **Dal ilerlediyse** yayın yeni commit'i görür: hazır imajlar kullanılmaz, yeni commit baştan derlenip yayımlanır. Hazırlıkla
+  yayın arasında varsayılan dala birleştirme yapma.
+- Yayında yeniden taranmaz: hazırlıktan sonra çıkan açıkları bu adım görmez.
+- **Kargo sırası bozulmaz:** NewestBuild imajın `created` zamanına bakar, etiketin ne zaman konduğuna değil; `created`
+  değişmez. Aynı repoda `created`'ı daha yeni bir `sha-` imajı varsa sonradan yayımlanan eski imaj seçilmez.
+  `created-from-commit: true` kullan: sıra derleme zamanını değil commit zamanını izler.
