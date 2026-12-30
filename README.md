@@ -5,7 +5,8 @@ Org'un ortak GitHub ayarları. `profile/README.md` org sayfasında görünür.
 ## Ortak imaj hattı: `.github/workflows/build-image.yml`
 
 Reusable workflow (`workflow_call`). Uygulama repoları commit SHA'sıyla sabitleyerek çağırır; hazır şablon
-`workflow-templates/app-ci.yml` (Actions → New workflow → "CatCore uygulama CI'ı").
+`workflow-templates/app-ci.yml` (Actions → New workflow → "CatCore uygulama CI'ı"). Bir repodan çok imaj:
+[tek derleme, çok imaj](#tek-derleme-çok-imaj-githubworkflowsbuild-imagesyml-v180).
 
 ```
 gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build (uzak BuildKit)
@@ -179,3 +180,46 @@ sırası böylece build sırasını değil commit sırasını izler.
 - Committer zamanı eski bir commit (eski dalın fast-forward'ı) ya da geçişteki ilk build, önceki imajın build
   zamanlı `created`'ından eski görünebilir; o zaman Kargo yeni Freight çıkarmaz.
 - `ARG SOURCE_DATE_EPOCH` diyen Dockerfile değeri RUN ortamında da görür; demeyen görmez.
+
+## Tek derleme, çok imaj: `.github/workflows/build-images.yml` (v1.8.0)
+
+Aynı Dockerfile'dan birden çok imaj çıkaran repolar için: ortak derleme aşaması bir kez koşar, bütün imajlar tek işte
+yayımlanır. `build-image.yml` tek imajlı yol olarak aynen kalır.
+
+```yaml
+jobs:
+  images:
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+    with:
+      dockerfile: Dockerfile
+      test-target: test
+      # imaj          Dockerfile aşaması   [CRITICAL | HIGH,CRITICAL]
+      images: |
+        shop/api      api
+        shop/worker   worker
+        shop/web      web                  HIGH,CRITICAL
+```
+
+```
+gitleaks → TEK docker buildx bake (test aşaması + bütün imajlar) → etiketsiz push
+  → imaj başına, 4'ü aynı anda: Trivy → cosign imza + SBOM → doğrulama → etiket sha-<12>
+```
+
+- **Düşen imaj:** derleme ya da test düşerse hiçbir imaj etiketlenmez. Bir imaj taramada ya da imzada düşerse yalnız o
+  etiketlenmez, ötekiler yayımlanır, iş kırmızı biter; özetteki tablo her imajın sonucunu yazar.
+- **Yeniden çalıştırma:** yalnız etiketi eksik imajlar derlenir, var olan etiket taşınmaz. Registry'ye ulaşılamazsa iş durur.
+- **Girdiler** `build-image.yml` ile aynı anlamda: `context`, `dockerfile`, `platform`, `build-args`, `test-target`, `push`,
+  `timeout-minutes`, `private-repos`, `created-from-commit`, `registry-oidc`, `npm-github-packages`. `test-command` yok.
+  Çıktılar: `images` (JSON: `[{image, digest, tag}]`) ve `tag`.
+- **`build-args` ortaktır, imaj başına verilemez:** ortak aşama ancak bütün hedeflerde aynıysa bir kez koşar. İmajlar arası
+  fark Dockerfile aşamasında olur (`FROM runtime AS api` / `COPY --from=build /out/api …`).
+- **`registry-oidc`:** Zot kuralı iş akışının adını da denetler; `build-images.yml` için ayrıca açılmalı (platform işi).
+- **BuildKit yükü:** `bake` birbirinden bağımsız aşamaların hepsini aynı anda başlatır. Ağır işi tek ortak `RUN`'da topla;
+  imaj başına ağır bir aşama kalıyorsa aynı anda koşanı kilitli önbellek bağıyla sınırla (aynı `id` = aynı sıra):
+
+```dockerfile
+FROM install AS build-api
+RUN --mount=type=cache,id=sira-1,target=/sira,sharing=locked  <ağır komut>
+FROM install AS build-web
+RUN --mount=type=cache,id=sira-2,target=/sira,sharing=locked  <ağır komut>
+```

@@ -1,0 +1,578 @@
+name: build-images
+
+# Org'un ortak imaj hattı, çok imajlı yol (reusable): bir repodan TEK derlemeyle birden çok imaj. Uygulama repoları çağırır:
+#
+#   jobs:
+#     images:
+#       uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+#       with:
+#         images: |
+#           shop/api     api
+#           shop/worker  worker
+#           shop/web     web     HIGH,CRITICAL
+#
+# Ne zaman: aynı Dockerfile'dan, ortak bir derleme aşamasını paylaşan birden çok imaj. Tek imaj için build-image.yml.
+#
+# Akış (yayım koşulu build-image.yml ile aynı: varsayılan dal; PR'da ve diğer dallarda sadece test + build):
+#   gitleaks → TEK `docker buildx bake` (test aşaması + bütün imajlar; ortak aşama bir kez koşar) → etiketsiz push (digest)
+#   → imaj başına, PARALLEL kadarı aynı anda: Trivy → cosign imza → SBOM attest → doğrulama → etiket sha-<12>
+# Etiket her imajda en son konur. Derleme ya da test düşerse hiçbir imaj etiketlenmez. Bir imaj taramada ya da imzada
+# düşerse yalnız o etiketlenmez, ötekiler yayımlanır, iş kırmızı biter; özet hangi imajların etiketlendiğini yazar.
+# Aynı commit yeniden çalıştırılırsa yalnız etiketi eksik imajlar derlenir; var olan etiket taşınmaz.
+#
+# Ortak aşama neden bir kez koşar: BuildKit aynı anda süren derlemelerin aynı adımını birleştirir (--no-cache ile de).
+# Bunun için hedefler arasında yalnız aşama ve çıktı farklıdır: context, Dockerfile, build-args, sırlar ve önbellek ad alanı
+# ortaktır. Bu yüzden imaj başına build-arg YOK; imajlar arası fark Dockerfile aşamasındadır. Derlemeler arasında
+# hiçbir şey paylaşılmaz.
+#
+# Güvenlik (runner, kimlikler, sırlar, registry-oidc, created-from-commit, önbelleksiz yayın, sabit araçlar) build-image.yml ile
+# aynıdır; gerekçeleri o dosyanın başında. İki dosyadaki ortak adımlar birlikte değiştirilir.
+
+on:
+  workflow_call:
+    inputs:
+      images:
+        description: "Satır başına bir imaj: <uygulama>/<bileşen> <Dockerfile aşaması> [CRITICAL | HIGH,CRITICAL]. Varsayılan seviye CRITICAL; # ile başlayan satır atlanır"
+        type: string
+        required: true
+      context:
+        description: "Ortak build bağlamı (repo köküne göre)"
+        type: string
+        default: "."
+      dockerfile:
+        description: "Ortak Dockerfile yolu (repo köküne göre). Boşsa <context>/Dockerfile"
+        type: string
+        default: ""
+      platform:
+        description: "Tek platform (BuildKit yerel mimaride çalışır, emülasyon yok)"
+        type: string
+        default: linux/amd64
+      build-args:
+        description: "Bütün imajlar için ortak, satır başına bir KEY=VALUE (sır koyma: imaj geçmişinde görünür)"
+        type: string
+        default: ""
+      test-target:
+        description: "Aynı derlemede bir kez çalıştırılan Dockerfile aşaması (ör. test). Çıktısı atılır; düşerse hiçbir imaj etiketlenmez"
+        type: string
+        default: ""
+      push:
+        description: "false: hiç yayımlama (sadece test + build). true olsa da sadece varsayılan dalda yayımlanır"
+        type: boolean
+        default: true
+      timeout-minutes:
+        description: "İşin süre sınırı (bütün imajlar tek işte)"
+        type: number
+        default: 60
+      private-repos:
+        description: "Git bağımlılığı olarak okunan özel CatCoreDevs-Ent repoları (virgül ya da satırla, ör. ccp-sdk). BuildKit secret id=github_token ve id=git_config (catcore-ci-deps App, contents:read)"
+        type: string
+        default: ""
+      created-from-commit:
+        description: "true: imajların created zamanı commit zamanı (SOURCE_DATE_EPOCH; Kargo NewestBuild)"
+        type: boolean
+        default: false
+      registry-oidc:
+        description: "true: Zot'a ortak kimlik yerine işin GitHub OIDC jetonuyla yazılır (çağıran işte id-token: write; Zot'ta <uygulama>/** kuralı bu repoya ve bu iş akışına açılmış olmalı)"
+        type: boolean
+        default: false
+      npm-github-packages:
+        description: "true: işin GITHUB_TOKEN'ı (çağıran işte packages: read) BuildKit'te secret id=npm_token (GitHub Packages)"
+        type: boolean
+        default: false
+    outputs:
+      images:
+        description: "Etiketli imajlar, JSON dizi: [{image, digest, tag}] (bu çalıştırmada etiketlenenler ve etiketi zaten olanlar); yayımlanmadıysa []"
+        value: ${{ jobs.build.outputs.images }}
+      tag:
+        description: "sha-<12>; yayımlanmadıysa boş"
+        value: ${{ jobs.build.outputs.tag }}
+
+# Workflow düzeyinde permissions yok: işin GITHUB_TOKEN'ı çağıran işin izinleriyle gelir (build-image.yml'deki gerekçe).
+
+jobs:
+  # github bağlamı çağıranındır. Herkese açık repoların işi self-hosted runner'a hiç gönderilmez.
+  public-repo:
+    if: ${{ github.event.repository.private != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Reddet
+        run: |
+          echo "::error::build-images sadece CatCoreDevs-Ent'in özel repolarında çalışır (self-hosted runner)."
+          echo "::error::Etkinlik 'repository' bilgisi taşımıyorsa (ör. schedule) da çalışmaz: push, pull_request ya da workflow_dispatch kullan."
+          exit 1
+
+  build:
+    if: ${{ github.event.repository.private == true && github.repository_owner == 'CatCoreDevs-Ent' }}
+    runs-on: catcore-arc
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    outputs:
+      images: ${{ steps.summary.outputs.images }}
+      tag: ${{ steps.summary.outputs.tag }}
+    env:
+      COSIGN_VERSION: v3.1.4
+      COSIGN_SHA256: 424e2c97d0b45fd7a6b608a87f090f35633f4c23ece5f092d48bba11aaf4bbfa
+      TRIVY_VERSION: 0.76.1
+      TRIVY_SHA256: c7cbe3137fb8a48a17574bede3dd6beb16742d1e9772929940fc90082c39d9c0
+      CRANE_VERSION: v0.22.1
+      CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+      GITLEAKS_VERSION: 8.30.1
+      GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+      # Aynı anda taranan ve imzalanan imaj sayısı. Runner'ın 4 CPU'su, 12 GB belleği var; iş dizini ve Trivy veritabanı
+      # (~2 GB) o belleğe sayılır. Ölçülen süreç belleği: 4 paralelde toplam ~0,3 GB (küçük imajlar, 26 imaj).
+      PARALLEL: "4"
+      # Girdiler betiklere ortam değişkeniyle girer (ifade enjeksiyonu yok).
+      IMAGES: ${{ inputs.images }}
+      CONTEXT: ${{ inputs.context }}
+      DOCKERFILE: ${{ inputs.dockerfile }}
+      PLATFORM: ${{ inputs.platform }}
+      BUILD_ARGS: ${{ inputs.build-args }}
+      TEST_TARGET: ${{ inputs.test-target }}
+      PUSH_INPUT: ${{ inputs.push }}
+      PRIVATE_REPOS: ${{ inputs.private-repos }}
+      NPM_GITHUB_PACKAGES: ${{ inputs.npm-github-packages }}
+      REGISTRY_OIDC: ${{ inputs.registry-oidc }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Girdiler ve runner ortamı
+        run: |
+          set -euo pipefail
+          [[ "$PLATFORM" =~ ^linux/[a-z0-9]+(/v[0-9])?$ ]] || { echo "::error::platform tek bir değer olmalı: $PLATFORM"; exit 1; }
+          stage='^[A-Za-z0-9][A-Za-z0-9._-]*$'
+          [[ -z "$TEST_TARGET" || "$TEST_TARGET" =~ $stage ]] || { echo "::error::test-target bir Dockerfile aşaması olmalı: $TEST_TARGET"; exit 1; }
+          : "${CI_REGISTRY:?runner ortamında CI_REGISTRY yok}" "${BUILDX_BUILDER:?runner ortamında BUILDX_BUILDER yok}"
+
+          # İmaj listesi → $WORK/plan.tsv: anahtar (bake hedefinin adı), imaj, aşama, Trivy seviyesi.
+          WORK="$RUNNER_TEMP/images"
+          mkdir -p "$WORK"
+          : >"$WORK/plan.tsv"
+          n=0
+          while read -r image target severity extra; do
+            if [[ -z "$image" || "$image" == \#* ]]; then continue; fi
+            severity="${severity:-CRITICAL}"
+            [[ "$image" =~ ^[a-z0-9]+([._-][a-z0-9]+)*/[a-z0-9]+([._-][a-z0-9]+)*$ ]] ||
+              { echo "::error::images: imaj '<uygulama>/<bileşen>' biçiminde olmalı (küçük harf): $image"; exit 1; }
+            [[ "$target" =~ $stage ]] || { echo "::error::images: $image satırında Dockerfile aşaması yok ya da geçersiz: '$target'"; exit 1; }
+            [[ "$severity" =~ ^(CRITICAL|HIGH,CRITICAL|CRITICAL,HIGH)$ ]] ||
+              { echo "::error::images: $image seviyesi CRITICAL ya da HIGH,CRITICAL olmalı: $severity"; exit 1; }
+            [[ -z "$extra" ]] || { echo "::error::images: $image satırında fazla alan var: $extra"; exit 1; }
+            if cut -f2 "$WORK/plan.tsv" | grep -qxF -- "$image"; then echo "::error::images: $image iki kez yazılmış"; exit 1; fi
+            n=$((n + 1))
+            key="$(printf 'i%02d-%s' "$n" "$image" | tr './' '__')"
+            printf '%s\t%s\t%s\t%s\n' "$key" "$image" "$target" "$severity" >>"$WORK/plan.tsv"
+          done <<<"$IMAGES"
+          (( n > 0 )) || { echo "::error::images boş"; exit 1; }
+
+          while IFS= read -r a; do
+            [[ -z "$a" || "$a" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]] || { echo "::error::build-args satırı KEY=VALUE olmalı: ${a%%=*}"; exit 1; }
+          done <<<"$BUILD_ARGS"
+
+          dep_repos=()
+          while IFS= read -r r; do
+            if [[ -z "$r" ]]; then continue; fi
+            [[ "$r" =~ ^[A-Za-z0-9._-]+$ ]] ||
+              { echo "::error::private-repos sadece CatCoreDevs-Ent repo adları içermeli (sahipsiz, ör. ccp-sdk): $r"; exit 1; }
+            dep_repos+=("$r")
+          done < <(printf '%s\n' "$PRIVATE_REPOS" | tr ', \t' '\n\n\n' | sort -u)
+          # Sadece dosyaların varlığına bakılır (içerik okunmaz).
+          if (( ${#dep_repos[@]} > 0 )) &&
+             { [[ -z "${CI_DEPS_APP_DIR:-}" ]] || ! test -s "$CI_DEPS_APP_DIR/app_id" || ! test -s "$CI_DEPS_APP_DIR/private_key"; }; then
+            echo "::error::private-repos verildi ama runner'da catcore-ci-deps App kimliği yok (CI_DEPS_APP_DIR: app_id, private_key)."
+            echo "::error::Platform işi: infra tofu ci_deps_github_app → arc-runners/github-app-ci-deps (docs/asama-4-runbook.md, P2)."
+            exit 1
+          fi
+
+          publish=false
+          if [[ "$PUSH_INPUT" == true && -n "$DEFAULT_BRANCH" && "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]; then
+            publish=true
+            # Kimlik dosyaları yerinde mi (içerikleri basılmaz).
+            test -s "${DOCKER_CONFIG:?}/config.json" || { echo "::error::Registry kimliği (DOCKER_CONFIG) yok"; exit 1; }
+            if ! test -s "${CI_COSIGN_KEY:?}" || ! test -s "${CI_COSIGN_PASSWORD_FILE:?}"; then
+              echo "::error::cosign anahtarı ya da parolası yok"; exit 1
+            fi
+            if [[ "$REGISTRY_OIDC" == true && -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]]; then
+              echo "::error::registry-oidc: çağıran işin izinlerinde id-token: write yok"; exit 1
+            fi
+          fi
+          if grep -qE '^BUILDKIT_(CACHE_MOUNT_NS|SANDBOX_HOSTNAME)(=|$)' <<<"$BUILD_ARGS"; then
+            echo "::warning::build-args'taki BUILDKIT_CACHE_MOUNT_NS / BUILDKIT_SANDBOX_HOSTNAME yok sayılır: bunları hat verir"
+          fi
+          kind=branch; ns="branch/$GITHUB_REPOSITORY"
+          if [[ "$publish" == true ]]; then kind=release; ns="release/$GITHUB_REPOSITORY/$(openssl rand -hex 16)"; fi
+          {
+            echo "PUBLISH=$publish"
+            echo "CACHE_KIND=$kind"
+            echo "DOCKERFILE=${DOCKERFILE:-$CONTEXT/Dockerfile}"
+            echo "CACHE_NS=$ns"
+            echo "TAG=sha-${GITHUB_SHA:0:12}"
+            echo "TOOLS=$RUNNER_TEMP/bin"
+            echo "WORK=$WORK"
+            echo "TRIVY_CACHE_DIR=$RUNNER_TEMP/trivy"
+            echo "DEP_REPOS=$(IFS=,; echo "${dep_repos[*]}")"
+          } >>"$GITHUB_ENV"
+          echo "$RUNNER_TEMP/bin" >>"$GITHUB_PATH"
+          echo "$n imaj, etiket=sha-${GITHUB_SHA:0:12} yayım=$publish (ref=$GITHUB_REF, varsayılan dal=$DEFAULT_BRANCH)"
+          cut -f2- "$WORK/plan.tsv"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # buildx ortamdaki SOURCE_DATE_EPOCH'u build-arg'a taşır; BuildKit config ve history created'ını ona eşitler.
+      # Dosya zamanları değişmez (rewrite-timestamp yok). Bütün hedefler aynı değeri görür (ortak aşama bölünmez).
+      - name: Commit zamanı
+        if: inputs.created-from-commit
+        run: |
+          set -euo pipefail
+          epoch="$(git log -1 --format=%ct HEAD)"
+          [[ "$epoch" =~ ^[0-9]+$ ]] || { echo "::error::commit zamanı okunamadı"; exit 1; }
+          echo "SOURCE_DATE_EPOCH=$epoch" >>"$GITHUB_ENV"
+          echo "created: $(date -u -d "@$epoch" +%FT%TZ) ($GITHUB_SHA)"
+
+      # Runner ayrıcalıksız (sudo yok): araçlar iş klasörüne kurulur.
+      - name: Araçlar (sabit sürüm, sha256)
+        run: |
+          set -euo pipefail
+          mkdir -p "$TOOLS" "$RUNNER_TEMP/dl"
+          cd "$RUNNER_TEMP/dl"
+          get() { curl -fsSL --retry 3 -o "$1" "$2" && echo "$3  $1" | sha256sum -c --quiet -; }
+          get gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" "$GITLEAKS_SHA256"
+          tar -xzf gitleaks.tgz -C "$TOOLS" gitleaks
+          if [[ "$PUBLISH" == true ]]; then
+            get cosign "https://github.com/sigstore/cosign/releases/download/${COSIGN_VERSION}/cosign-linux-amd64" "$COSIGN_SHA256"
+            install -m 0755 cosign "$TOOLS/cosign"
+            get trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz" "$TRIVY_SHA256"
+            tar -xzf trivy.tgz -C "$TOOLS" trivy
+            get crane.tgz "https://github.com/google/go-containerregistry/releases/download/${CRANE_VERSION}/go-containerregistry_Linux_x86_64.tar.gz" "$CRANE_SHA256"
+            tar -xzf crane.tgz -C "$TOOLS" crane
+          fi
+          rm -rf "$RUNNER_TEMP/dl"
+          # registry-oidc: jeton birkaç dakikalık, bu yüzden Zot'a yazan her komut yenisini alır:
+          #   zot <komut…>  → geçici DOCKER_CONFIG (0600) + registrytoken; komut bitince silinir, değer basılmaz.
+          # Girdi kapalıyken komut ortak kimlikle (runner'ın DOCKER_CONFIG'i) aynen koşar.
+          cat >"$TOOLS/zot" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          if [[ "${REGISTRY_OIDC:-}" != true ]]; then exec "$@"; fi
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          curl -fsS --retry 3 -H @<(printf 'Authorization: Bearer %s' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN") \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=$CI_REGISTRY" |
+            jq -e --arg r "$CI_REGISTRY" '(.value | strings | select(length > 0)) as $t | {auths: {($r): {registrytoken: $t}}}' >"$d/config.json" ||
+            { echo "::error::GitHub OIDC jetonu alınamadı"; exit 1; }
+          DOCKER_CONFIG="$d" "$@"
+          EOF
+          chmod 0755 "$TOOLS/zot"
+          ls "$TOOLS"
+
+      # Etiketi olan imaj yeniden derlenmez, etiketi taşınmaz (yeniden çalıştırma yalnız eksikleri derler). "Yok" yalnız
+      # kaydın 404'üdür: kayda ulaşılamazsa iş durur, var olan etiketin üstüne yazılmaz.
+      # İmajın durumu: $WORK/<anahtar>.state (var, etiketlendi ya da düştüğü adım) ve .digest.
+      - name: Etiketi eksik imajlar
+        id: existing
+        run: |
+          set -euo pipefail
+          : >"$WORK/missing.tsv"
+          while IFS=$'\t' read -r key image target severity; do
+            if [[ "$PUBLISH" == true ]]; then
+              ref="$CI_REGISTRY/$image:$TAG"
+              if digest="$(crane digest "$ref" 2>"$WORK/err")"; then
+                echo "::notice::$ref zaten var ($digest); derlenmiyor"
+                echo "$digest" >"$WORK/$key.digest"
+                echo "var" >"$WORK/$key.state"
+                continue
+              elif ! grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN' "$WORK/err"; then
+                echo "::error::$ref var mı anlaşılamadı: $(tail -n1 "$WORK/err")"
+                exit 1
+              fi
+            fi
+            printf '%s\t%s\t%s\t%s\n' "$key" "$image" "$target" "$severity" >>"$WORK/missing.tsv"
+          done <"$WORK/plan.tsv"
+          missing="$(wc -l <"$WORK/missing.tsv")"
+          echo "missing=$missing" >>"$GITHUB_OUTPUT"
+          echo "derlenecek imaj: $missing"
+
+      - name: Sır taraması (gitleaks)
+        if: steps.existing.outputs.missing != '0'
+        run: gitleaks dir . --redact --no-banner --exit-code 1
+
+      # Özel bağımlılık token'ları test-command'dan SONRA üretilir (o adım görmez), dosyaya (0600, RUNNER_TEMP) yazılır ve
+      # buildx'e --secret id=…,src=… ile verilir. Değerler hiçbir zaman basılmaz; API hatasında yalnızca HTTP kodu ve
+      # GitHub'ın mesajı yazılır. App token'ı: JWT (App anahtarıyla, 9 dk) → org kurulumu → yalnızca DEP_REPOS'a
+      # contents:read kurulum token'ı (create-github-app-token kullanılmaz: anahtarı girdi olarak ister).
+      - name: BuildKit sırları
+        if: steps.existing.outputs.missing != '0' && (env.DEP_REPOS != '' || inputs.npm-github-packages)
+        env:
+          NPM_TOKEN: ${{ inputs.npm-github-packages && github.token || '' }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          umask 077
+          d="$RUNNER_TEMP/build-secrets"
+          mkdir -p "$d"
+          echo "BUILD_SECRETS=$d" >>"$GITHUB_ENV"
+          if [[ -n "$DEP_REPOS" ]]; then
+            b64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
+            api() { # api <yöntem> <yol> <başlık dosyası> [gövde] → HTTP kodu; yanıt $d/resp'te
+              local a=(-sS --retry 2 -o "$d/resp" -w '%{http_code}' -X "$1" -H @"$3"
+                       -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28')
+              if [[ $# -gt 3 ]]; then a+=(-H 'Content-Type: application/json' --data "$4"); fi
+              curl "${a[@]}" "$GITHUB_API_URL$2"
+            }
+            fail() { echo "::error::catcore-ci-deps: $1 (HTTP $2: $(jq -r '.message // "?"' "$d/resp" 2>/dev/null))"; exit 1; }
+            now="$(date +%s)"
+            header="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
+            payload="$(jq -cn --arg iss "$(<"$CI_DEPS_APP_DIR/app_id")" --argjson now "$now" \
+                        '{iat: ($now - 60), exp: ($now + 540), iss: $iss}' | b64url)"
+            sig="$(printf '%s.%s' "$header" "$payload" | openssl dgst -sha256 -binary -sign "$CI_DEPS_APP_DIR/private_key" | b64url)"
+            echo "::add-mask::$sig"
+            printf 'Authorization: Bearer %s.%s.%s\n' "$header" "$payload" "$sig" >"$d/jwt.h"
+            unset sig
+            code="$(api GET "/orgs/$OWNER/installation" "$d/jwt.h")"
+            [[ "$code" == 200 ]] || fail "App $OWNER'a kurulu değil ya da anahtar geçersiz" "$code"
+            inst="$(jq -r '.id' "$d/resp")"
+            body="$(jq -cn --arg r "$DEP_REPOS" '{repositories: ($r | split(",")), permissions: {contents: "read"}}')"
+            code="$(api POST "/app/installations/$inst/access_tokens" "$d/jwt.h" "$body")"
+            [[ "$code" == 201 ]] || fail "token alınamadı (repolar App'in kurulumunda mı: $DEP_REPOS)" "$code"
+            tok="$(jq -r '.token // empty' "$d/resp")"
+            [[ -n "$tok" ]] || fail "yanıtta token yok" "$code"
+            echo "::add-mask::$tok"
+            printf '%s' "$tok" >"$d/github_token"
+            printf 'Authorization: Bearer %s\n' "$tok" >"$d/token.h"
+            echo "App token: $(jq -r '[.repositories[].name] | join(",")' "$d/resp"), izinler $(jq -c '.permissions' "$d/resp"), bitiş $(jq -r '.expires_at' "$d/resp")"
+            unset tok
+            rm -f "$d/jwt.h" "$d/resp"
+            # Hazır git ayarı, token İÇERMEZ. Yardımcı yalnızca CatCoreDevs-Ent yollarında ve yalnızca "get"te yanıt verir;
+            # token'ı o anda secret dosyasından okur: URL'ye, argümana, .git/config'e ve git'in hata iletilerine girmez
+            # (buildkitd'nin build geçmişi RUN log'larını maskesiz tutar). ssh biçimli adresler https'e çevrilir.
+            # GITHUB_TOKEN_FILE: github_token başka yere bağlandıysa (ör. target=… ile) onun yolu.
+            cat >"$d/git_config" <<'EOF'
+          [credential "https://github.com/CatCoreDevs-Ent/"]
+              helper =
+              helper = "!f() { test \"$1\" = get || exit 0; t=\"${GITHUB_TOKEN_FILE:-/run/secrets/github_token}\"; test -s \"$t\" || exit 0; printf 'username=x-access-token\\npassword=%s\\n' \"$(cat \"$t\")\"; }; f"
+              useHttpPath = true
+          [url "https://github.com/CatCoreDevs-Ent/"]
+              insteadOf = ssh://git@github.com/CatCoreDevs-Ent/
+              insteadOf = git+ssh://git@github.com/CatCoreDevs-Ent/
+              insteadOf = git@github.com:CatCoreDevs-Ent/
+          EOF
+          fi
+          if [[ "$NPM_GITHUB_PACKAGES" == true ]]; then
+            [[ -n "$NPM_TOKEN" ]] || { echo "::error::işin GITHUB_TOKEN'ı boş"; exit 1; }
+            printf '%s' "$NPM_TOKEN" >"$d/npm_token"
+          fi
+          echo "BuildKit secret'ları: $(cd "$d" && ls github_token git_config npm_token 2>/dev/null | paste -sd' ')"
+
+      # TEK bake çağrısı: test aşaması ve eksik imajların hepsi. Push digest'le, etiketsiz: tarama ve imzadan önce hiçbir
+      # etiket oluşmaz. Hedefler yalnız aşama ve çıktıda ayrılır (ortak aşama bir kez koşar). build-args, context ve dockerfile
+      # --set ile verilir: bake dosyasındaki metin şablon sayılır (${…}), --set değeri olduğu gibi geçer.
+      # bake repo dışındaki dosyaya ancak --allow ile erişir: yalnız sırlar (okuma) ve oci dizini (yazma) açılır.
+      - name: Test, build ve etiketsiz push
+        id: build
+        if: steps.existing.outputs.missing != '0'
+        run: |
+          set -euo pipefail
+          meta="$RUNNER_TEMP/build-meta.json"
+          bake="$RUNNER_TEMP/bake.json"
+          oci="$RUNNER_TEMP/oci"
+          secrets=()
+          for s in github_token git_config npm_token; do
+            if [[ -n "${BUILD_SECRETS:-}" && -f "$BUILD_SECRETS/$s" ]]; then secrets+=("id=$s,src=$BUILD_SECRETS/$s"); fi
+          done
+          mode=cacheonly
+          if [[ "$PUBLISH" == true ]]; then mode=push; fi
+          # BuildKit jetonla (registrytoken) gönderemiyor: imajlar dosyaya yazılır, crane gönderir (digest aynı kalır).
+          if [[ "$PUBLISH" == true && "$REGISTRY_OIDC" == true ]]; then mode=oci; fi
+          jq -Rn --arg mode "$mode" --arg registry "$CI_REGISTRY" --arg oci "$oci" --arg test "$TEST_TARGET" \
+             --arg platform "$PLATFORM" --arg source "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" --arg revision "$GITHUB_SHA" '
+            def output($key; $image):
+              if $mode == "push" then "type=image,name=\($registry)/\($image),push-by-digest=true,name-canonical=true,push=true,oci-mediatypes=true"
+              elif $mode == "oci" then "type=oci,dest=\($oci)/\($key),tar=false,oci-mediatypes=true"
+              else "type=cacheonly" end;
+            {platforms: [$platform], "no-cache": ($mode != "cacheonly"), secret: $ARGS.positional} as $common
+            | ([inputs | split("\t") | {key: .[0], value: ($common + {
+                  target: .[2],
+                  labels: {"org.opencontainers.image.source": $source, "org.opencontainers.image.revision": $revision},
+                  output: [output(.[0]; .[1])]})}]
+               + (if $test == "" then [] else [{key: "test", value: ($common + {target: $test, output: ["type=cacheonly"]})}] end)
+               | from_entries) as $targets
+            | {group: {default: {targets: ($targets | keys)}}, target: $targets}
+          ' --args ${secrets[@]+"${secrets[@]}"} <"$WORK/missing.tsv" >"$bake"
+
+          args=(--file "$bake" --metadata-file "$meta" --provenance=false --sbom=false
+                --set "*.context=$GITHUB_WORKSPACE/$CONTEXT" --set "*.dockerfile=$GITHUB_WORKSPACE/$DOCKERFILE")
+          if [[ -n "${BUILD_SECRETS:-}" ]]; then args+=(--allow "fs.read=$BUILD_SECRETS"); fi
+          if [[ "$mode" == oci ]]; then mkdir -p "$oci"; args+=(--allow "fs.write=$oci"); fi
+          if [[ -n "${SOURCE_DATE_EPOCH:-}" ]]; then args+=(--set "*.args.SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH"); fi
+          while IFS= read -r a; do if [[ -n "$a" ]]; then args+=(--set "*.args.$a"); fi; done <<<"$BUILD_ARGS"
+          # BUILD_ARGS'tan sonra: aynı ad iki kez verilirse sonuncusu geçerlidir.
+          args+=(--set "*.args.BUILDKIT_CACHE_MOUNT_NS=$CACHE_NS"
+                 --set "*.args.BUILDKIT_SANDBOX_HOSTNAME=$CACHE_KIND-build")
+          docker buildx bake "${args[@]}"
+
+          if [[ "$PUBLISH" == true ]]; then
+            while IFS=$'\t' read -r key image _ _; do
+              digest="$(jq -r --arg k "$key" '.[$k]."containerimage.digest" // empty' "$meta")"
+              [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::$image: build digest'i okunamadı"; exit 1; }
+              echo "$digest" >"$WORK/$key.digest"
+              echo "derlendi: $CI_REGISTRY/$image@$digest (etiketsiz)"
+            done <"$WORK/missing.tsv"
+          fi
+
+      # Build başarısız olsa da (always) App token'ı iptal edilir ve dosyalar silinir; sonraki adımlar onları görmez.
+      - name: BuildKit sırlarını sil
+        if: always() && env.BUILD_SECRETS != ''
+        run: |
+          set -uo pipefail
+          if [[ -s "$BUILD_SECRETS/token.h" ]]; then
+            code="$(curl -sS -o /dev/null -w '%{http_code}' -X DELETE -H @"$BUILD_SECRETS/token.h" \
+                    -H 'Accept: application/vnd.github+json' "$GITHUB_API_URL/installation/token")" || code="istek başarısız"
+            echo "App token iptali: HTTP $code"
+          fi
+          rm -rf "$BUILD_SECRETS"
+
+      # İmaj başına tek betik (sign-image), PARALLEL kadarı aynı anda. Biri düşerse ötekiler sürer; xargs sonda hata verir.
+      # Trivy veritabanı bir kez iner; her imajın önbellek dizini ayrıdır (Trivy'nin tarama önbelleğini tek süreç açabilir),
+      # veritabanlarına bağ verilir. Java veritabanı yalnız jar'lı imaj varsa, kilit altında bir kez iner.
+      # İmza ve kapının gerekçeleri: build-image.yml "Trivy" ve "cosign imza ve SBOM".
+      - name: Trivy, imza, SBOM ve etiket
+        if: env.PUBLISH == 'true' && steps.existing.outputs.missing != '0'
+        run: |
+          set -euo pipefail
+          cat >"$TOOLS/sign-image" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          IFS=$'\t' read -r key image _ severity < <(awk -F'\t' -v k="$1" '$1 == k' "$WORK/missing.tsv")
+          state() { echo "$1" >"$WORK/$key.state"; }
+          digest="$(<"$WORK/$key.digest")"
+          ref="$CI_REGISTRY/$image"
+          d="$WORK/$key.d"
+          mkdir -p "$d/tmp" "$d/trivy"
+          trap 'rm -rf "$d"' EXIT
+          export TMPDIR="$d/tmp"
+
+          if [[ "$REGISTRY_OIDC" == true ]]; then
+            state "gönderme"
+            zot crane push "$RUNNER_TEMP/oci/$key" "$ref@$digest" >/dev/null
+            rm -rf "$RUNNER_TEMP/oci/$key"
+          fi
+
+          state "Trivy taraması"
+          shared="$TRIVY_CACHE_DIR"
+          ln -s "$shared/db" "$d/trivy/db"
+          ln -s "$shared/java-db" "$d/trivy/java-db"
+          export TRIVY_CACHE_DIR="$d/trivy"
+          ignore=()
+          for f in .trivyignore.yaml .trivyignore; do [[ -f "$f" ]] && { ignore=(--ignorefile "$f"); break; }; done
+          common=(--quiet --image-src remote --scanners vuln --timeout 15m --skip-db-update --skip-java-db-update "${ignore[@]}")
+          report() { trivy image "${common[@]}" --list-all-pkgs --format json -o "$d/trivy.json" "$ref@$digest"; }
+          if ! report 2>"$d/err"; then
+            if ! grep -qi 'java db' "$d/err"; then cat "$d/err"; exit 1; fi
+            (
+              flock 9
+              if [[ ! -f "$shared/java-db/metadata.json" ]]; then
+                TRIVY_CACHE_DIR="$shared" trivy image --quiet --download-java-db-only
+              fi
+            ) 9>"$shared/java.lock"
+            report
+          fi
+          trivy convert --scanners vuln --format table --severity HIGH,CRITICAL "$d/trivy.json"
+          trivy convert --format cyclonedx -o "$d/sbom.cdx.json" "$d/trivy.json"
+          jq -r '[.Results[]?.Vulnerabilities[]?.Severity] | group_by(.) | map("\(.[0]): \(length)") | join(", ") | if . == "" then "açık yok" else . end' \
+            "$d/trivy.json" >"$WORK/$key.vulns"
+          if ! trivy image "${common[@]}" --severity "$severity" --ignore-unfixed --exit-code 1 --format table "$ref@$digest"; then
+            state "Trivy kapısı ($severity)"
+            echo "::error::$severity seviyesinde düzeltmesi olan açık var ya da tarama düştü: $ref@$digest etiketlenmedi (imzalanmadı)"
+            exit 1
+          fi
+
+          state "imza ve SBOM"
+          COSIGN_PASSWORD="$(cat "$CI_COSIGN_PASSWORD_FILE")"
+          export COSIGN_PASSWORD
+          sc=(--yes --timeout 15m --key "$CI_COSIGN_KEY" --signing-config "$WORK/signing-config.json")
+          zot cosign sign "${sc[@]}" "$ref@$digest"
+          zot cosign attest "${sc[@]}" --type cyclonedx --predicate "$d/sbom.cdx.json" "$ref@$digest"
+          unset COSIGN_PASSWORD
+          v=(--timeout 15m --key "$WORK/cosign.pub" --insecure-ignore-tlog=true)
+          cosign verify "${v[@]}" "$ref@$digest" >/dev/null
+          cosign verify-attestation "${v[@]}" --type cyclonedx "$ref@$digest" >/dev/null
+          echo "imza ve SBOM doğrulandı: $ref@$digest"
+
+          state "etiket"
+          # Aynı commit'in başka bir çalıştırması bu arada etiketlediyse onunki kalır.
+          if now="$(crane digest "$ref:$TAG" 2>/dev/null)"; then
+            echo "::notice::$ref:$TAG bu arada başka bir çalıştırmada etiketlendi ($now); taşınmadı"
+            echo "$now" >"$WORK/$key.digest"
+            state "var"
+            exit 0
+          fi
+          zot crane tag "$ref@$digest" "$TAG"
+          [[ "$(crane digest "$ref:$TAG")" == "$digest" ]] || { echo "::error::$ref:$TAG başka digest'i gösteriyor"; exit 1; }
+          state "etiketlendi"
+          echo "etiketlendi: $ref:$TAG"
+          EOF
+          chmod 0755 "$TOOLS/sign-image"
+
+          for n in 1 2 3; do
+            if trivy image --quiet --download-db-only; then break; fi
+            if (( n == 3 )); then echo "::error::Trivy veritabanı indirilemedi"; exit 1; fi
+            sleep 5
+          done
+          cosign signing-config create --out "$WORK/signing-config.json"
+          COSIGN_PASSWORD="$(cat "$CI_COSIGN_PASSWORD_FILE")" cosign public-key --key "$CI_COSIGN_KEY" >"$WORK/cosign.pub"
+          echo "açık anahtar sha256: $(sha256sum <"$WORK/cosign.pub" | cut -d' ' -f1)"
+
+          # Günlükler karışmasın: her imajın çıktısı bitince tek grup olarak basılır.
+          # shellcheck disable=SC2016
+          cut -f1 "$WORK/missing.tsv" | xargs -P "$PARALLEL" -I{} bash -c '
+            start=$SECONDS; rc=0
+            sign-image "$1" >"$WORK/$1.log" 2>&1 || rc=$?
+            exec 9>"$WORK/print.lock"; flock 9
+            echo "::group::$1: $(cat "$WORK/$1.state") ($((SECONDS - start)) sn)"
+            cat "$WORK/$1.log"
+            echo "::endgroup::"
+            exit "$rc"' _ {}
+
+      # Hata olsa da (always) yazılır: hangi imaj etiketli, hangisi nerede kaldı.
+      - name: Özet
+        id: summary
+        if: always() && env.PUBLISH == 'true'
+        run: |
+          set -euo pipefail
+          : >"$WORK/tagged.tsv"
+          total=0
+          rows=""
+          while IFS=$'\t' read -r key image _ _; do
+            total=$((total + 1))
+            state="$(cat "$WORK/$key.state" 2>/dev/null || echo "iş derlemede ya da öncesinde durdu")"
+            digest="$(cat "$WORK/$key.digest" 2>/dev/null || true)"
+            vulns="$(cat "$WORK/$key.vulns" 2>/dev/null || echo "-")"
+            case "$state" in
+              etiketlendi) result="etiketlendi" ;;
+              var) result="etiketi zaten vardı" ;;
+              *) result="**ETİKETLENMEDİ** ($state)"; echo "::error::$image etiketlenmedi: $state" ;;
+            esac
+            if [[ "$state" == etiketlendi || "$state" == var ]]; then
+              printf '%s\t%s\n' "$CI_REGISTRY/$image" "$digest" >>"$WORK/tagged.tsv"
+            fi
+            rows+="| \`$image\` | $result | $vulns | \`${digest:--}\` |"$'\n'
+          done <"$WORK/plan.tsv"
+          tagged="$(wc -l <"$WORK/tagged.tsv")"
+          {
+            echo "### $TAG: $tagged/$total imaj etiketli"
+            echo
+            echo "| İmaj | Sonuç | Trivy | Digest |"
+            echo "|---|---|---|---|"
+            printf '%s' "$rows"
+            if (( tagged < total )); then
+              echo
+              echo "Trivy kapısında kalan imaj için taban imajı ya da bağımlılığı güncelle, ya da gerekçeyle .trivyignore'a ekle. İşi yeniden çalıştırmak yalnız etiketi eksik imajları derler."
+            fi
+          } >>"$GITHUB_STEP_SUMMARY"
+          echo "etiketli: $tagged/$total"
+          {
+            echo "tag=$TAG"
+            echo "images=$(jq -Rnc --arg tag "$TAG" '[inputs | split("\t") | {image: .[0], digest: .[1], tag: $tag}]' "$WORK/tagged.tsv")"
+          } >>"$GITHUB_OUTPUT"
