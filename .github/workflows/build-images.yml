@@ -318,7 +318,8 @@ jobs:
             if [[ -n "$base" ]]; then printf '%s\t%s\t%s\n' "$key" "$image" "$base" >>"$WORK/bases.tsv"; fi
           done <"$WORK/plan.tsv"
 
-          # Komutun gördüğü her şey burada: kimlik yolları, GitHub jetonları ve GITHUB_ENV/OUTPUT/PATH geçmez.
+          # env -i yalnız değişkenleri temizler (kimlik yolları, jetonlar, GITHUB_ENV/OUTPUT/PATH geçmez); yalıtım değildir,
+          # komut deponun kendi kodu sayılır.
           clean="$RUNNER_TEMP/affected"
           mkdir -p "$clean/home" "$clean/tmp"
           jq -Rn '[inputs | split("\t") | {key: .[1], value: .[2]}] | from_entries' "$WORK/bases.tsv" >"$clean/bases.json"

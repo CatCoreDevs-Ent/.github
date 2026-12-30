@@ -18,7 +18,7 @@ gitleaks → test (runner komutu ya da Dockerfile'ın test aşaması) → build 
   dağıtıma gidemez (dağıtım yalnızca `sha-*` etiketlerini izler). İstisna: repo kökünde gerekçeli `.trivyignore`.
 - İmza anahtarlı (cosign), şeffaflık kaydına yazılmaz; imza ve SBOM OCI 1.1 referrer'ı olarak imajın yanında durur.
   Doğrulama: `cosign verify --key cosign.pub --insecure-ignore-tlog <imaj>` (açık anahtar platform reposunda).
-- Etiketten sonra Kargo'ya tek istek gider, yeni imaj aralıklı tarama beklenmeden bulunur (v1.8.0). Adres runner'ın
+- Etiketten sonra Kargo'ya tek istek gider, yeni imaj aralıklı tarama beklenmeden bulunur (v1.9.0). Adres runner'ın
   ortamından gelir; yoksa adım atlanır, hata işi düşürmez. Çağırandan izin ya da sır istemez.
 - Yalnızca org'un özel repolarında çalışır (self-hosted runner `catcore-arc`); herkese açık repodan çağrılırsa iş
   reddedilir. Kimlikler runner'ın ortamından gelir, çağıranın secret vermesi gerekmez.
@@ -230,7 +230,7 @@ FROM install AS build-web
 RUN --mount=type=cache,id=sira-2,target=/sira,sharing=locked  <ağır komut>
 ```
 
-### Yalnız değişen imajlar (`affected-command`)
+### Yalnız değişen imajlar (`affected-command`, v1.9.0)
 
 ```yaml
     with:
