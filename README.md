@@ -191,7 +191,7 @@ yayımlanır. `build-image.yml` tek imajlı yol olarak aynen kalır.
 ```yaml
 jobs:
   images:
-    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.9.0
     with:
       dockerfile: Dockerfile
       test-target: test
@@ -216,7 +216,7 @@ gitleaks → TEK docker buildx bake (test aşaması + bütün imajlar) → etike
   `sha-<12>`'yi izlediği için hiçbir ortama gitmez. Aşağıda.
 - **Girdiler** `build-image.yml` ile aynı anlamda: `context`, `dockerfile`, `platform`, `build-args`, `test-target`, `push`,
   `timeout-minutes`, `private-repos`, `created-from-commit`, `registry-oidc`, `npm-github-packages`. `test-command` yok.
-  Ek girdiler: `release` (varsayılan `true`), `affected-command`. Çıktılar: `images` (JSON: `[{image, digest, tag}]`) ve `tag`.
+  Ek girdiler: `release` (varsayılan `true`), `affected-command`, `affected-all`. Çıktılar: `images` (JSON: `[{image, digest, tag}]`) ve `tag`.
 - **`build-args` ortaktır, imaj başına verilemez:** ortak aşama ancak bütün hedeflerde aynıysa bir kez koşar. İmajlar arası
   fark Dockerfile aşamasında olur (`FROM runtime AS api` / `COPY --from=build /out/api …`).
 - **`registry-oidc`:** Zot kuralı iş akışının adını da denetler; `build-images.yml` için ayrıca açılmalı (platform işi).
@@ -240,18 +240,23 @@ RUN --mount=type=cache,id=sira-2,target=/sira,sharing=locked  <ağır komut>
         shop/worker   worker
 ```
 
-1. Hat tam git geçmişiyle checkout eder ve her imajın **tabanını** bulur: kayıttaki `sha-<12>` etiketlerinden `HEAD`'in
-   geçmişinde en yeni olan commit (`hazir-` sayılmaz).
+1. Hat tam git geçmişiyle checkout eder ve her imajın **tabanını** bulur: Kargo'nun (NewestBuild) seçeceği imajın commit'i, yani
+   kayıttaki `sha-<12>` etiketlerinden `created`'ı en yeni olan (`hazir-` sayılmaz). O commit `HEAD`'in geçmişinde değilse taban
+   yoktur; eski bir etikete düşülmez.
 2. Komut repo kökünde koşar. `BASES_FILE` tabanları gösterir: `{"shop/api": "<40 haneli commit>"}`; tabanı olmayan imaj
    dosyada yoktur. Etkilenenleri stdout'a yazar (günlük için stderr): `[{"app": "shop", "component": "api", "package": "api-service"}]`.
 3. Yalnız o imajlar derlenir; aşama ve seviye `images` satırından gelir. Paketler boşlukla ayrılıp `PACKAGES` build-arg'ı olur.
-   `[]` ise hiçbir şey derlenmez, iş yeşil biter. Değişmeyen imaj yeni etiket almaz, eski `sha-` etiketiyle kalır.
+   `[]` ise özet "Değişen yok" der, iş yeşil biter. Değişmeyen imaj yeni etiket almaz, eski `sha-` etiketiyle kalır.
 
 - **Tabanı olmayan imaj** komut ne derse desin derlenir. Komut onu listelemezse paketi bilinmez: `PACKAGES` hiç verilmez, uyarı
   basılır. Dockerfile `PACKAGES` boşken **bütün** paketleri derlemeli.
+- **Hepsini derle:** `affected-all: true` ile komut koşmaz, bütün imajlar derlenir; bu commit'in etiketi olan yine atlanır.
+  Çağıran, elle tetikte varsayılanı `false` olan bir girdi açıp buraya bağlar.
+- **Tek bileşenli repo** da değişmeyeni atlamak istiyorsa bu yolu tek satırlık `images` ile çağırır: `build-image.yml`'de
+  `affected-command` yok, taban bulma ve çıktı denetimi iki ayrı yerde yaşamasın.
 - `images` listesinde olmayan imaj uyarıyla atlanır. Komut hata verir ya da çıktısı bozuk olursa iş durur.
 - Komut temiz ortamla koşar: jeton, kimlik yolu ve `GITHUB_ENV`/`GITHUB_OUTPUT` geçmez. Runner'da `python3` (3.12), `jq` ve
-  `git` var; Docker, Node ve Rust yok.
+  `git` var; Node ve Rust (`cargo`) yok.
 - Tam geçmiş `.git`'i büyütür: `.dockerignore`'da `.git` olmalı.
 
 ### Önce hazırla, sonra yayımla (`release`)
@@ -266,7 +271,7 @@ on:
         default: false
 jobs:
   images:
-    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.8.0
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-images.yml@<commit-sha> # v1.9.0
     with:
       release: ${{ inputs.release }}
       created-from-commit: true
