@@ -48,7 +48,7 @@ jobs:
     # permissions:
     #   contents: read
     #   packages: read
-    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@b9b244f8884cdea63c989262269e4dcb005e4a43 # v1.6.0
+    uses: CatCoreDevs-Ent/.github/.github/workflows/build-image.yml@95d84dd7ef8386f1ae06f274ed9dbcfeec186493 # v1.7.0
     with:
       image: UYGULAMA/${{ matrix.component }}
       context: ${{ matrix.context }}
